@@ -1,33 +1,43 @@
-# TASK: Фиксация текущей точки проекта (SUMMARY.md, ARCHITECTURE.md, .gitignore)
+# TASK: Stage 1.7.5 — Legacy HP EWS (`/SSI/*.htm`) and Event Log Parser (M1214nfh Support)
 
-## Цель
-Зафиксировать актуальное состояние проекта **PrinterDoc** после завершения сетевого блока (Этапы 1 и 1.5), расширенной диагностики EWS, генерации отчётов и прямой печати по порту 9100 — перед паузой до начала Этапа 2 (локальный RAG по сервис-мануалам).
+## 1. General Requirements
+- Language: Python 3.12, strict type hints, no extra third-party libraries (use `aiohttp`, `re`, and standard library only).
+- Keep the relative file path comment on the first line of each file (e.g., `# connectors/ews_legacy.py`).
+- All modules, classes, and functions must have docstrings in Russian.
 
-## Правила и ограничения
-- Редактировать ТОЛЬКО файлы `.gitignore`, `docs/SUMMARY.md` и `docs/ARCHITECTURE.md`.
-- Не менять исходный код Python-модулей (`connectors/*`, `reporting/*`, `config/*`, `scripts/*`).
-- **Формат отчёта:** НЕ выводить содержимое файлов целиком. Написать только список изменённых файлов и краткое резюме обновлений.
+## 2. Update `connectors/ews_legacy.py`
+Extend the legacy parser to support older HP models (M1214nfh, M1132, M1212, M1536) using `/SSI/*.htm` endpoints:
 
-## Задача 1: `.gitignore`
-Убедиться, что в `.gitignore` добавлены:
-- `reports/` (папка с сохранёнными отчётами диагностики)
-- `.venv/`
-- `__pycache__/`
-- `*.py[cod]`
+### Endpoints to fetch concurrently in `get_legacy_hp_data(session, ip)`
+Fetch the following URLs via `asyncio.gather` (ignoring 404/network errors on individual pages):
+- `http://{ip}/` and `http://{ip}/SSI/index.htm` — device model from `<title>` and device status.
+- `http://{ip}/SSI/supply_status.htm` and `http://{ip}/info_deviceStatus.html` — toner level percentage (`0..100` integer near `Черный картридж` / `Black Cartridge` / `Приблизительный уровень` / `Approximate`).
+- `http://{ip}/SSI/info_configuration.htm` and `http://{ip}/info_configuration.html` — configuration, page counters, and jam counters.
 
-## Задача 2: Актуализация `docs/ARCHITECTURE.md`
-Обновить структуру репозитория и описание потоков данных, отразив фактически реализованные модули:
-- `connectors/ews_hp.py`: сбор базового снимка (`aiohpprinter`) + парсинг LEDM XML (`ProductConfigDyn.xml`, `ProductUsageDyn.xml`, `NetAppsDyn.xml`) — серийный номер, SKU, MAC (включая извлечение из UUID), Hostname, прошивка, пробег с дуплексом, счётчики сканера (стекло + АПД отдельно с автоопределением `is_mfp` / `has_adf`), копии, замятия и журнал событий (`ProductLogsDyn.xml`).
-- `connectors/net_scan.py`: `tcp_probe`, `identify_printer` (SNMPv2c `sysDescr` + HP EWS fallback + JetDirect 9100), `scan_subnet`, `discover_local_subnets`, `scan_auto` (автопоиск сетей, безопасное SNMP/SLP-пробуждение строго для `169.254.0.0/16` в режиме `active`, тихий режим `--passive` и список IP `--file`).
-- `connectors/raw_print.py`: прямая печать текстовых отчётов на `TCP 9100` (PJL + PCL) без драйверов.
-- `reporting/builder.py`: формирование подробного сервисного отчёта (`build_printer_report`), компактной сводки (`build_summary_report`) с поддержкой `lang="ru"` (консоль и сохранение в `reports/`) и `lang="en"` (прямая печать ASCII), `save_report_to_file`.
-- `config/error_codes.py`: двуязычный справочник (`KNOWN_CODES` / `KNOWN_CODES_EN` — 90+ кодов, `PREFIX_CODES` / `PREFIX_CODES_EN` — 17 семейств) и `resolve_error_code(code, lang)`.
-- `scripts/check_printer.py` и `scripts/scan_network.py`: интерактивный CLI (`[0 / Enter]` — сводка по всем, `[1..N]` — отчёт по принтеру, `[p]` / `[pa]` — печать на `9100`, `[s]` / `[sa]` — сохранение в `reports/`).
+### Fields to extract from `info_configuration.htm` (support both RU and EN labels)
+- `serial_number`: value after `Серийный номер продукта` / `Product Serial Number`.
+- `firmware`: value after `Код даты микропрограммы` / `Firmware Datecode` / `Firmware Revision`.
+- `hostname`: value after `Имя хоста` / `Host Name` / `Hostname`.
+- `mac_address`: value after `Аппаратный адрес` / `Hardware Address` / `MAC Address` (normalize to `AA:BB:CC:DD:EE:FF`).
+- `page_count`: integer value after `Черный картридж` (under the `Число страниц` / `Page Counts` section, do not confuse with `%` toner level) or `Всего отпечатков` / `Total Impressions`.
+- `jams` (`dict[str, int]`):
+  - Value after `Всего замятий на входе` / `Total Input Jams` → key `"В лотках подачи"`.
+  - Value after `Всего замятий на выходе` / `Total Output Jams` → key `"На выходе"`.
+  - Value after `Всего замятий в обл.карт.` / `Total Cartridge Area Jams` → key `"В области картриджа"`.
+  - `"total"`: sum of all detected jam zones.
 
-## Задача 3: Актуализация `docs/SUMMARY.md`
-Обновить раздел «Текущее состояние» в `docs/SUMMARY.md`:
-- Зафиксировать завершение **Этапа 1**, **Этапа 1.5** и **базового модуля отчётов/печати (`reporting/builder.py` + `connectors/raw_print.py`)**, протестированных на реальных принтерах HP (M521dn, M1536dnf и др.).
-- Указать, что следующим шагом является **Этап 2 (локальный RAG по PDF сервис-мануалам)** после наполнения базы `data/manuals/`.
+### New Legacy Event Log Function
+Add `async def get_legacy_event_log(ip: str) -> list[dict[str, Any]]`:
+- Fetch `http://{ip}/SSI/info_eventlog.htm` using `EWS_TIMEOUT`.
+- Parse table rows matching `Index | Event Code | Page Count` (e.g., `10 | 10.3300 | 164184`), extracting `code` (pattern `\d+\.\w+`), `page_count` (int), and `timestamp: None`.
+- Return a list of dicts: `[{"code": ..., "page_count": ..., "timestamp": None}, ...]`.
 
-## Проверка
-Выведи краткий список изменённых файлов и резюме внесённых обновлений.
+## 3. Integrate into `connectors/ews_hp.py`
+- In `get_hp_snapshot`:
+  - Map all new fields from `get_legacy_hp_data`: `firmware`, `hostname`, `mac_address`, `serial_number`, `page_count` (into both `page_count` and `usage["total_pages"]`), `toner`, `status`, and `jams` (if legacy `jams` is non-empty).
+- In `get_event_log(ip: str)`:
+  - If `http://{ip}/DevMgmt/ProductLogsDyn.xml` returns 404 or an empty list, fall back to `await get_legacy_event_log(ip)` and return events from `/SSI/info_eventlog.htm`.
+
+## 4. Verification
+- Run `py_compile` on `connectors/ews_legacy.py` and `connectors/ews_hp.py`.
+- Run an internal unit test (do not print file contents in chat) using real M1214nfh sample text (`CNJ8F13DFB`, `88:51:FB:E7:1D:CA`, `164184`, jams `38/559/15`, events `10.3300` and `99.101F`).

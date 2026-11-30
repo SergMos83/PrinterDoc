@@ -1,6 +1,8 @@
 # config/settings.py
 """Глобальные константы проекта PrinterDoc."""
 
+from pathlib import Path
+
 # Таймаут HTTP-запросов к встроенному веб-серверу (EWS) принтера, секунды
 EWS_TIMEOUT: int = 10
 
@@ -9,3 +11,12 @@ SNAPSHOT_ENDPOINTS: dict[str, str] = {}
 
 # Справочник известных кодов событий/ошибок (заполняется на следующих этапах)
 KNOWN_CODES: dict[str, str] = {}
+
+# Начальный последний октет диапазона поиска принтеров в подсети офиса
+PRINTER_START_OCTET: int = 50
+
+# Количество последовательных IP-адресов для опроса (по умолчанию .50–.53)
+PRINTER_SCAN_COUNT: int = 4
+
+# Путь к таблице локаций (реестру офисов) по умолчанию
+OFFICES_FILE_PATH: Path = Path("data/offices.csv")

@@ -1,3 +1,4 @@
+# .gitignore
 # --- Виртуальное окружение Python ---
 .venv/
 
@@ -11,3 +12,8 @@ reports/
 # --- PDF сервис-мануалов: в репозитории хранится только README ---
 data/manuals/*.pdf
 !data/manuals/README.md
+
+# --- Реестр офисов и результаты опроса (создаются локально) ---
+data/offices.csv
+data/offices.tsv
+data/printers.json

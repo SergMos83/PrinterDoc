@@ -1,0 +1,44 @@
+# Виртуальные окружения Python
+.venv/
+venv/
+env/
+
+# Системные и кэш-папки Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Базы данных для будущего RAG и векторные индексы
+*.db
+*.sqlite
+*.sqlite3
+chroma_db/
+faiss_index/
+vector_store/
+
+# Тяжелые документы (сервис-мануалы, дампы, архивы)
+*.pdf
+*.djvu
+*.zip
+*.rar
+*.7z
+*.xml
+*.pcap
+*.pcapng
+
+# Сгенерированные отчеты и логи диагностики
+reports/
+logs/
+*.log
+*.csv
+*.xlsx
+
+# Системные папки IDE и Git
+.git/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

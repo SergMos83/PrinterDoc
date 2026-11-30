@@ -2,6 +2,8 @@
 """Асинхронные коннекторы к встроенному веб-серверу (EWS) принтеров HP."""
 
 import asyncio
+import html
+import re
 import xml.etree.ElementTree as ET
 from typing import Any
 
@@ -9,6 +11,18 @@ import aiohttp
 from aiohpprinter import HpPrinter, HpPrinterError
 
 from config.settings import EWS_TIMEOUT
+from connectors.ews_legacy import get_legacy_event_log, get_legacy_hp_data
+
+# Содержимое тега <title> главной страницы EWS (без учёта регистра).
+_HTML_TITLE_RE: re.Pattern[str] = re.compile(
+    r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL
+)
+
+# Завершающий IP-адрес в заголовке, например
+# "HP LaserJet Professional M1214nfh MFP\t10.15.21.51".
+_TRAILING_IP_RE: re.Pattern[str] = re.compile(
+    r"(?:\s*\b\d{1,3}(?:\.\d{1,3}){3})\s*$"
+)
 
 
 def _local_name(tag: str) -> str:
@@ -187,7 +201,67 @@ async def _fetch_xml(
         return None
 
 
-async def get_hp_snapshot(ip: str) -> dict[str, Any]:
+def _network_root_cause(error: BaseException) -> BaseException | None:
+    """
+    Найти исходную сетевую ошибку в цепочке причин исключения.
+
+    Просматривает `__cause__`/`__context__` и возвращает первый
+    `OSError`/`asyncio.TimeoutError` либо `None`, если сетевой ошибки
+    в цепочке нет.
+    """
+    current: BaseException | None = error
+    seen: set[int] = set()
+
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, (OSError, asyncio.TimeoutError)):
+            return current
+        current = current.__cause__ or current.__context__
+
+    return None
+
+
+async def _fetch_html_title_model(
+    session: aiohttp.ClientSession, ip: str
+) -> str | None:
+    """
+    Получить название модели из заголовка главной страницы EWS принтера.
+
+    Старые модели HP (например, LaserJet Professional M1214nfh MFP) не отдают
+    название через `aiohpprinter` и `ProductConfigDyn.xml`, но выводят его
+    в `<title>` страницы `http://{ip}/` вместе с IP-адресом. Из полученной
+    строки убираются пробелы и табуляции, а завершающий IP-адрес
+    отбрасывается: `"HP LaserJet Professional M1214nfh MFP\\t10.15.21.51"`
+    превращается в `"HP LaserJet Professional M1214nfh MFP"`.
+
+    Запрос выполняется с таймаутом сессии. Возвращает очищенное название
+    модели либо `None`, если страница недоступна, ответила не-200 статусом
+    или заголовок не распознан.
+    """
+    url = f"http://{ip}/"
+
+    try:
+        async with session.get(url, ssl=False) as response:
+            if response.status != 200:
+                return None
+            page = await response.text(errors="ignore")
+    except (aiohttp.ClientError, asyncio.TimeoutError):
+        return None
+
+    match = _HTML_TITLE_RE.search(page)
+    if match is None:
+        return None
+
+    title = html.unescape(match.group(1))
+    title = re.sub(r"\s+", " ", title).strip()
+    title = _TRAILING_IP_RE.sub("", title).strip()
+    return title or None
+
+
+async def get_hp_snapshot(
+    ip: str,
+    raise_network_errors: bool = False,
+) -> dict[str, Any]:
     """
     Получить агрегированный снимок состояния принтера.
 
@@ -195,7 +269,9 @@ async def get_hp_snapshot(ip: str) -> dict[str, Any]:
     устройства, детальные счётчики, замятия) — из XML-эндпоинтов HP EWS.
 
     Возвращает словарь с ключами:
-      - model: str
+      - model: str (при отсутствии данных в aiohpprinter и
+        ProductConfigDyn.xml берётся из `<title>` главной страницы EWS,
+        затем из тегов MakeAndModel/ProductName конфигурации)
       - status: str
       - toner: dict
       - page_count: int
@@ -207,8 +283,22 @@ async def get_hp_snapshot(ip: str) -> dict[str, Any]:
       - capabilities: dict[str, bool] (is_mfp, has_adf)
       - jams: dict[str, int] (total и разбивка по зонам)
 
+    Если критичные данные отсутствуют (нет модели либо одновременно нет
+    счётчика страниц, тонера и серийного номера), выполняется разбор HTML-
+    страниц старого EWS через `connectors.ews_legacy.get_legacy_hp_data`
+    и найденные значения (прошивка, имя хоста, серийный номер, MAC-адрес,
+    счётчик страниц, тонер, статус и счётчики замятий по зонам)
+    подставляются в снимок (модели M1214nfh, M1132, P1102, M1536
+    не поддерживают XML-эндпоинты LEDM).
+
     Если принтер недоступен (сетевая ошибка, таймаут, ошибка HTTP),
     возвращает {"error": "offline"}.
+
+    Параметр `raise_network_errors` управляет обработкой сетевых сбоев:
+    при `True` исходное исключение (`aiohttp.ClientConnectorError`,
+    `OSError`, `asyncio.TimeoutError`) пробрасывается вызывающему коду,
+    чтобы пакетный опрос мог отличить `NO_ROUTE` от `OFFLINE`; при `False`
+    (по умолчанию) сохраняется прежнее поведение с `{"error": "offline"}`.
     """
     # Библиотека aiohpprinter не управляет сессией: создаём и закрываем сами.
     timeout = aiohttp.ClientTimeout(total=EWS_TIMEOUT)
@@ -220,12 +310,28 @@ async def get_hp_snapshot(ip: str) -> dict[str, Any]:
             # update() — агрегированный вызов: собирает все доступные эндпоинты
             # и толерантен к отсутствию опциональных данных.
             data = await printer.update()
-        except (HpPrinterError, aiohttp.ClientError, asyncio.TimeoutError):
-            # Любая сетевая/транспортная ошибка или ошибка разбора — считаем offline
+        except (aiohttp.ClientConnectorError, OSError, asyncio.TimeoutError):
+            # Сетевой сбой: пакетному опросу нужно исходное исключение,
+            # чтобы отличить отсутствие маршрута (NO_ROUTE) от OFFLINE.
+            if raise_network_errors:
+                raise
+            return {"error": "offline"}
+        except (HpPrinterError, aiohttp.ClientError):
+            # Ошибка разбора/HTTP без сведений о маршруте — считаем offline
             return {"error": "offline"}
 
-        # Если библиотека сообщает, что принтер не в сети — тоже offline
+        # Если библиотека сообщает, что принтер не в сети — тоже offline.
+        # update() поглощает ошибку обязательного status-эндпоинта, поэтому
+        # при пакетном опросе повторяем запрос статуса, чтобы получить
+        # исходную сетевую ошибку и корректно классифицировать её.
         if not data.online:
+            if raise_network_errors:
+                try:
+                    await printer.status()
+                except HpPrinterError as exc:
+                    root_cause = _network_root_cause(exc)
+                    if root_cause is not None:
+                        raise root_cause from exc
             return {"error": "offline"}
 
         # --- Дополнительные XML-эндпоинты EWS (параллельно) ---
@@ -273,6 +379,18 @@ async def get_hp_snapshot(ip: str) -> dict[str, Any]:
         model: str = ""
         if device is not None:
             model = device.make_and_model or ""
+
+        # Старые модели (например, HP M1214nfh) не отдают название ни через
+        # aiohpprinter, ни через ProductConfigDyn.xml — пробуем заголовок
+        # главной страницы EWS.
+        if not model.strip():
+            model = await _fetch_html_title_model(session, ip) or ""
+
+        # Последний резерв — теги конфигурации устройства.
+        if not model.strip():
+            model = (
+                _first_text(config_index, "MakeAndModel", "ProductName") or ""
+            )
 
         # --- Статус ---
         status: str = ""
@@ -424,6 +542,62 @@ async def get_hp_snapshot(ip: str) -> dict[str, Any]:
             jam_total = sum(zones.values())
         jams: dict[str, int] = {"total": jam_total, **zones}
 
+        # --- Старый EWS без LEDM/XML (M1214nfh, M1132, P1102, M1536) ---
+        # Если критичных данных нет, добираем их из HTML-страниц EWS.
+        if not model.strip() or (
+            page_count == 0 and not toner and not serial_number
+        ):
+            legacy = await get_legacy_hp_data(session, ip)
+
+            legacy_model = str(legacy.get("model") or "").strip()
+            if not model.strip() and legacy_model:
+                model = legacy_model
+
+            legacy_status = legacy.get("status")
+            if not status and isinstance(legacy_status, str):
+                status = legacy_status
+
+            legacy_toner = legacy.get("toner_level")
+            if isinstance(legacy_toner, int) and "black" not in toner:
+                toner["black"] = {"level": legacy_toner, "state": None}
+
+            legacy_pages = legacy.get("page_count")
+            if page_count == 0 and isinstance(legacy_pages, int):
+                page_count = legacy_pages
+            if total_pages is None and page_count:
+                total_pages = int(page_count)
+
+            legacy_serial = legacy.get("serial_number")
+            if not serial_number and isinstance(legacy_serial, str):
+                serial_number = legacy_serial
+
+            legacy_firmware = legacy.get("firmware")
+            if not firmware and isinstance(legacy_firmware, str):
+                firmware = legacy_firmware
+
+            legacy_hostname = legacy.get("hostname")
+            if not hostname and isinstance(legacy_hostname, str):
+                hostname = legacy_hostname
+
+            legacy_mac = legacy.get("mac_address")
+            if not mac_address and isinstance(legacy_mac, str):
+                mac_address = _normalize_mac(legacy_mac)
+
+            # Счётчики замятий старого EWS приходят по зонам с ключом total.
+            legacy_jams = legacy.get("jams")
+            if isinstance(legacy_jams, dict) and legacy_jams:
+                legacy_zones: dict[str, int] = {
+                    str(zone): int(count)
+                    for zone, count in legacy_jams.items()
+                    if isinstance(count, int)
+                }
+                if legacy_zones:
+                    jams = legacy_zones
+
+            # Старые МФУ определяются по названию модели из HTML.
+            if "MFP" in model.upper():
+                is_mfp = True
+
         return {
             "model": model,
             "status": status,
@@ -451,34 +625,43 @@ async def get_hp_snapshot(ip: str) -> dict[str, Any]:
 
 async def get_event_log(ip: str) -> list[dict[str, Any]]:
     """
-    Получить журнал событий через EWS (ProductLogsDyn.xml).
+    Получить журнал событий через EWS.
 
-    Универсальный парсер: ищет элементы по локальному имени тега,
-    игнорируя namespace (работает и для старых M1536dnf, и для новых 521).
+    Сначала используется универсальный XML-эндпоинт
+    `/DevMgmt/ProductLogsDyn.xml` (LEDM): элементы ищутся по локальному
+    имени тега без учёта namespace, поэтому парсер работает и для старых
+    M1536dnf, и для новых моделей.
 
     Возвращает список словарей:
       [{"code": "13.0000", "page_count": 234896, "timestamp": None}, ...]
 
-    Если журнал пуст, эндпоинт вернул 404 или XML не распознан —
+    Если эндпоинт вернул 404, пустой журнал или некорректный XML (старые
+    M1214nfh, M1212, M1132 отдают журнал только в HTML), выполняется разбор
+    страницы `/SSI/info_eventlog.htm` через
+    `connectors.ews_legacy.get_legacy_event_log`. При сетевой ошибке
     возвращает пустой список [].
     """
     url = f"http://{ip}/DevMgmt/ProductLogsDyn.xml"
     timeout = aiohttp.ClientTimeout(total=EWS_TIMEOUT)
 
+    xml_bytes: bytes | None = None
     async with aiohttp.ClientSession(timeout=timeout) as session:
         try:
             async with session.get(url) as response:
-                if response.status == 404:
-                    return []
-                response.raise_for_status()
-                xml_bytes = await response.read()
+                if response.status != 404:
+                    response.raise_for_status()
+                    xml_bytes = await response.read()
         except (aiohttp.ClientError, asyncio.TimeoutError):
             return []
+
+    # 404 — журнала LEDM нет, пробуем HTML-страницу старого EWS.
+    if xml_bytes is None:
+        return await get_legacy_event_log(ip)
 
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError:
-        return []
+        return await get_legacy_event_log(ip)
 
     events: list[dict[str, Any]] = []
 
@@ -517,5 +700,9 @@ async def get_event_log(ip: str) -> list[dict[str, Any]]:
                 "page_count": page_count,
                 "timestamp": timestamp,
             })
+
+    # Пустой журнал LEDM — резервный разбор /SSI/info_eventlog.htm.
+    if not events:
+        return await get_legacy_event_log(ip)
 
     return events
