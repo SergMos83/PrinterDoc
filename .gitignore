@@ -17,3 +17,4 @@ data/manuals/*.pdf
 data/offices.csv
 data/offices.tsv
 data/printers.json
+data/printdoctor.db

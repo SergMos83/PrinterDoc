@@ -13,7 +13,7 @@ import io
 import ipaddress
 import re
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
@@ -21,7 +21,8 @@ import aiohttp
 from aiohpprinter import HpPrinterError
 
 from config.settings import PRINTER_SCAN_COUNT, PRINTER_START_OCTET
-from connectors.ews_hp import get_hp_snapshot
+from connectors.ews_hp import get_event_log, get_hp_snapshot
+from storage.db import compute_new_errors, get_latest_snapshot
 
 # Коды системных ошибок Windows, означающие отсутствие маршрута до сети:
 # 1231 — ERROR_NETWORK_UNREACHABLE (сеть полностью отключена),
@@ -117,12 +118,19 @@ class PrinterTarget:
 
 @dataclass(slots=True)
 class PrinterScanResult:
-    """Результат опроса одной цели: статус, снимок и описание ошибки."""
+    """Результат опроса одной цели: статус, снимок и описание ошибки.
+
+    Поля `events` и `new_errors` заполняются пакетным опросом только при
+    включённых флагах `include_events` / `check_db_delta`; по умолчанию они
+    пусты, поэтому существующий CLI продолжает работать без изменений.
+    """
 
     target: PrinterTarget
     status: Literal["ONLINE", "OFFLINE", "NO_ROUTE"]
     data: dict[str, Any] | None = None
     error_detail: str | None = None
+    events: list[dict[str, Any]] = field(default_factory=list)
+    new_errors: list[str] = field(default_factory=list)
 
 
 def _decode_table(path: Path) -> str:
@@ -503,9 +511,46 @@ async def _check_target(
     )
 
 
+async def _attach_events(
+    result: PrinterScanResult,
+    semaphore: asyncio.Semaphore,
+    check_db_delta: bool,
+) -> PrinterScanResult:
+    """
+    Дополнить результат опроса журналом событий и списком новых ошибок.
+
+    Журнал запрашивается только для ONLINE-целей: для остальных статусов
+    результат возвращается без изменений. При `check_db_delta` из истории
+    `storage/db.py` берётся последний сохранённый снимок (по серийному
+    номеру, затем по IP) и сравнивается с текущим журналом; коды событий,
+    которых не было ранее, попадают в `new_errors`.
+    """
+    if result.status != "ONLINE":
+        return result
+
+    async with semaphore:
+        events = await get_event_log(result.target.ip)
+    result.events = events
+
+    if check_db_delta:
+        snapshot = result.data or {}
+        device_info = snapshot.get("device_info") or {}
+        serial_number = (
+            device_info.get("serial_number")
+            if isinstance(device_info, dict)
+            else None
+        )
+        previous = get_latest_snapshot(serial_number, result.target.ip)
+        result.new_errors = compute_new_errors(events, previous)
+
+    return result
+
+
 async def check_targets_batch(
     targets: list[PrinterTarget],
     concurrency: int = 10,
+    include_events: bool = False,
+    check_db_delta: bool = False,
 ) -> list[PrinterScanResult]:
     """
     Асинхронно опросить список целей и вернуть результаты в исходном порядке.
@@ -516,6 +561,12 @@ async def check_targets_batch(
     ошибки отсутствия маршрута (`winerror` 1231/10051/10065, `ENETUNREACH`,
     `EHOSTUNREACH`, включая вложенный `.os_error` у
     `aiohttp.ClientConnectorError`) — `NO_ROUTE`.
+
+    При `include_events` для ONLINE-целей дополнительно запрашивается журнал
+    событий (`get_event_log`) и заполняется поле `events`. При
+    `check_db_delta` журнал сравнивается с последним сохранённым снимком из
+    `storage/db.py`, а коды новых ошибок попадают в поле `new_errors`.
+    Оба флага по умолчанию выключены — поведение CLI не меняется.
     """
     if not targets:
         return []
@@ -526,4 +577,16 @@ async def check_targets_batch(
     results: list[PrinterScanResult] = await asyncio.gather(
         *(_check_target(target, semaphore) for target in targets)
     )
+
+    if include_events or check_db_delta:
+        events_semaphore = asyncio.Semaphore(concurrency)
+        results = list(
+            await asyncio.gather(
+                *(
+                    _attach_events(result, events_semaphore, check_db_delta)
+                    for result in results
+                )
+            )
+        )
+
     return results
