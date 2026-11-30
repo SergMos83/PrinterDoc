@@ -43,8 +43,9 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "address": ("адрес", "address"),
 }
 
-# Код локации: 3–4 буквы или цифры (например, MSK1, SPB2, VRN).
-_OFFICE_CODE_RE: re.Pattern[str] = re.compile(r"^[A-Z0-9]{3,4}$")
+# Код локации: 2–32 символа без пробелов и разделителей таблицы
+# (например, MSK1, DELTA, SKK/SOCH, СПБ-2).
+_OFFICE_CODE_RE: re.Pattern[str] = re.compile(r"^[^\s;\t\r\n]{2,32}$")
 
 # Разделители токенов CLI-аргументов: пробелы, запятые и точки с запятой.
 _TOKEN_SPLIT_RE: re.Pattern[str] = re.compile(r"[\s,;]+")
@@ -73,8 +74,8 @@ class OfficeLocation:
         self.code = str(self.code).strip().upper()
         if _OFFICE_CODE_RE.fullmatch(self.code) is None:
             raise ValueError(
-                "Код локации должен состоять из 3–4 букв или цифр: "
-                f"{self.code!r}"
+                "Код локации должен содержать от 2 до 32 символов "
+                f"без пробелов: {self.code!r}"
             )
 
         raw_subnet = str(self.subnet).strip()
