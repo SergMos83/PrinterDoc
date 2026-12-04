@@ -1,0 +1,102 @@
+{
+  "HP Laser 107a": {
+    "tier": "entry",
+    "rec_monthly_pages": 1500,
+    "fuser_limit": 40000
+  },
+  "HP Laser MFP 135w": {
+    "tier": "entry",
+    "rec_monthly_pages": 1500,
+    "fuser_limit": 40000
+  },
+  "HP Laser MFP 137fnw": {
+    "tier": "entry",
+    "rec_monthly_pages": 1500,
+    "fuser_limit": 40000
+  },
+  "HP LaserJet Pro M1214nfh MFP": {
+    "tier": "mid",
+    "rec_monthly_pages": 3000,
+    "fuser_limit": 80000
+  },
+  "HP LaserJet M1536dnf MFP": {
+    "tier": "mid",
+    "rec_monthly_pages": 3000,
+    "fuser_limit": 80000
+  },
+  "HP LaserJet Pro M402dn": {
+    "tier": "mid",
+    "rec_monthly_pages": 4500,
+    "fuser_limit": 100000
+  },
+  "HP LaserJet Pro M404dn": {
+    "tier": "mid",
+    "rec_monthly_pages": 4500,
+    "fuser_limit": 100000
+  },
+  "HP LaserJet Pro MFP M426fdn": {
+    "tier": "mid",
+    "rec_monthly_pages": 4500,
+    "fuser_limit": 100000
+  },
+  "HP LaserJet Pro MFP M428fdn": {
+    "tier": "mid",
+    "rec_monthly_pages": 4500,
+    "fuser_limit": 100000
+  },
+  "HP LaserJet Pro 4003dn": {
+    "tier": "mid",
+    "rec_monthly_pages": 4500,
+    "fuser_limit": 100000
+  },
+  "HP LaserJet Pro MFP 4103fdw": {
+    "tier": "mid",
+    "rec_monthly_pages": 4500,
+    "fuser_limit": 100000
+  },
+  "HP LaserJet Pro MFP M521dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 12000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Pro M501dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 12000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Pro M506dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 12000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Pro M507dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 12000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Pro MFP M527dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 12000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Pro MFP M528dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 12000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Enterprise M607dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 20000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Enterprise M608dn": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 20000,
+    "fuser_limit": 225000
+  },
+  "HP LaserJet Enterprise E52645": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 20000,
+    "fuser_limit": 225000
+  }
+}

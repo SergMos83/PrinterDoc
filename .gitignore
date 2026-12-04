@@ -26,3 +26,7 @@ data/*.db-shm
 
 # --- Пользовательские настройки приложения (правятся в окне «Настройки») ---
 data/user_settings.json
+
+# --- Самообучающийся реестр нормативов моделей (создаётся из config/seed) ---
+# В Git хранится только seed-файл config/default_model_specs.json.
+data/model_specs.json

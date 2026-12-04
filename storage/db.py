@@ -41,6 +41,19 @@ MAC-адрес → IP (`sn:` / `mac:` / `ip:`). Если аппарат рань
 1 000 стр.» (`errors_per_1k`) для аппаратов с пробегом от 200 страниц;
 коды расшифровываются русскими названиями узлов из `HP_ERROR_CATEGORIES`.
 
+Виртуальный счётчик печки хранится в колонках `devices.fuser_reset_pages`
+и `devices.fuser_limit`: процедура `record_fuser_maintenance` фиксирует
+выполненное ТО (обнуляет счётчик и дописывает дату в комментарий), а
+`compute_device_health_metrics` считает остаток ресурса печки, прогноз
+месячной нагрузки `load_ratio` и подсказку о ротации парка по нормативам
+модели из `config.model_specs`.
+
+Светофор филиалов (`get_branch_traffic_light`) группирует активные
+аппараты по коду офиса и выставляет `RED` (`КРИТИЧНО`) при пропусках
+сканирований, критичных ошибках `50./51./52.` и высокой плотности ошибок,
+`YELLOW` (`ВНИМАНИЕ`) — при перегрузе, низком ресурсе печки или тонера и
+замятиях лотка, `GREEN` (`НОРМА`) — когда проблем нет.
+
 Все операции потокобезопасны: записи сериализуются модульной блокировкой,
 каждый вызов открывает короткоживущее соединение. `print()` и `input()`
 не используются — модуль ничего не выводит, результаты возвращаются
@@ -62,6 +75,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from config.model_specs import get_or_register_model_spec
 from config.settings import (
     ARCHIVE_MISSED_THRESHOLD,
     DB_FILE_PATH,
@@ -117,6 +131,49 @@ _CONSUMABLE_CODE_PREFIX: str = "10."
 # метрика не показательна и в окне «История и Дельта» выводится прочерк.
 _DENSITY_MIN_PAGES: int = 200
 
+# Текст отметки в комментарии аппарата при выполненном ТО печки.
+_FUSER_NOTE_TEXT: str = "Выполнено ТО / замена печки"
+
+# Формат даты в отметке о выполненном ТО (`[ДД.ММ.ГГГГ]`).
+_NOTE_DATE_FORMAT: str = "%d.%m.%Y"
+
+# Префиксы критичных кодов ошибок, переводящих филиал в состояние «КРИТИЧНО».
+_CRITICAL_ERROR_PREFIXES: tuple[str, ...] = ("50.", "51.", "52.")
+
+# Коды замятий лотка подачи (жёлтый уровень светофора филиалов).
+_TRAY_JAM_CODES: tuple[str, ...] = ("13.01", "13.B2")
+
+# Порог пропущенных сканирований для красного уровня светофора.
+_TRAFFIC_RED_MISSED_SCANS: int = 3
+
+# Порог плотности аппаратных ошибок «Ошибок / 1 000 стр.» для красного уровня.
+_TRAFFIC_RED_DENSITY: float = 5.0
+
+# Порог перегрузки (прогноз нагрузки к рекомендованному объёму) — жёлтый.
+_TRAFFIC_YELLOW_LOAD_RATIO: float = 1.5
+
+# Порог остатка ресурса печки (%), ниже которого филиал получает «ВНИМАНИЕ».
+_TRAFFIC_YELLOW_FUSER_PCT: float = 15.0
+
+# Порог остатка чёрного тонера (%), ниже которого филиал получает «ВНИМАНИЕ».
+_TRAFFIC_YELLOW_TONER: int = 15
+
+# Русские подписи цветов светофора филиалов.
+_TRAFFIC_LABELS: dict[str, str] = {
+    "RED": "КРИТИЧНО",
+    "YELLOW": "ВНИМАНИЕ",
+    "GREEN": "НОРМА",
+}
+
+# Порядок сортировки светофора: критичные филиалы выводятся первыми.
+_TRAFFIC_ORDER: dict[str, int] = {"RED": 0, "YELLOW": 1, "GREEN": 2}
+
+# Условный код офиса для аппаратов без локации.
+_NO_OFFICE_CODE: str = "БЕЗ ОФИСА"
+
+# Подпись филиала, у которого не обнаружено проблем.
+_TRAFFIC_OK_TEXT: str = "Проблем не выявлено"
+
 # SQL создания таблиц и индексов (выполняется при каждом открытии базы).
 _SCHEMA_SQL: tuple[str, ...] = (
     """
@@ -140,6 +197,8 @@ _SCHEMA_SQL: tuple[str, ...] = (
         is_supported INTEGER NOT NULL DEFAULT 1,
         notes TEXT NOT NULL DEFAULT '',
         is_archived INTEGER NOT NULL DEFAULT 0,
+        fuser_reset_pages INTEGER NOT NULL DEFAULT 0,
+        fuser_limit INTEGER NOT NULL DEFAULT 0,
         first_seen_at TEXT NOT NULL,
         last_seen_at TEXT NOT NULL
     )
@@ -249,6 +308,21 @@ def _int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return int(value)
+
+
+def _row_value(row: Any, key: str, fallback: Any = None) -> Any:
+    """Прочитать поле строки `devices` из `dict` или `sqlite3.Row`.
+
+    Унифицирует доступ к строке в функциях, которые получают как словарь
+    из `list_devices`, так и `sqlite3.Row` из запроса: отсутствующее поле
+    возвращает значение `fallback`, а не выбрасывает исключение.
+    """
+    if isinstance(row, dict):
+        return row.get(key, fallback)
+    if isinstance(row, sqlite3.Row):
+        keys = row.keys()
+        return row[key] if key in keys else fallback
+    return fallback
 
 
 def _toner_black(snapshot: dict[str, Any]) -> int | None:
@@ -430,7 +504,9 @@ def _migrate_devices_columns(connection: sqlite3.Connection) -> None:
     парсером EWS (по умолчанию `1`, чтобы старые записи не отбрасывались),
     `notes` — комментарий инженера к аппарату (пустая строка по умолчанию),
     `is_archived` — автоматический архив после
-    `ARCHIVE_MISSED_THRESHOLD` пропущенных сканирований (по умолчанию `0`).
+    `ARCHIVE_MISSED_THRESHOLD` пропущенных сканирований (по умолчанию `0`),
+    `fuser_reset_pages` — пробег на момент последнего ТО печки,
+    `fuser_limit` — индивидуальный ресурс печки аппарата (страниц).
     """
     columns = _table_columns(connection, "devices")
     if not columns:
@@ -453,6 +529,16 @@ def _migrate_devices_columns(connection: sqlite3.Connection) -> None:
         connection.execute(
             "ALTER TABLE devices ADD COLUMN "
             "is_archived INTEGER NOT NULL DEFAULT 0"
+        )
+    if "fuser_reset_pages" not in columns:
+        connection.execute(
+            "ALTER TABLE devices ADD COLUMN "
+            "fuser_reset_pages INTEGER NOT NULL DEFAULT 0"
+        )
+    if "fuser_limit" not in columns:
+        connection.execute(
+            "ALTER TABLE devices ADD COLUMN "
+            "fuser_limit INTEGER NOT NULL DEFAULT 0"
         )
 
 
@@ -1316,6 +1402,33 @@ def _top_hardware_code(codes: list[str]) -> str | None:
     return min(counts.items(), key=lambda item: (-item[1], item[0]))[0]
 
 
+def _period_days_between(
+    days: int | None,
+    start_row: sqlite3.Row,
+    end_row: sqlite3.Row,
+) -> int:
+    """Определить длину периода аппарата в днях для прогнозов нагрузки.
+
+    Для предустановленных окон (`days` > 0) используется длина окна. Для
+    произвольного диапазона, режима «с прошлого скана» и «за всё время»
+    берётся интервал между первым и последним снимком аппарата, но не
+    меньше одних суток — иначе дневная нагрузка делилась бы на ноль.
+    """
+    if isinstance(days, int) and not isinstance(days, bool) and days > 0:
+        return days
+
+    start_at = _text_or_none(start_row["scanned_at"])
+    end_at = _text_or_none(end_row["scanned_at"])
+    if start_at is None or end_at is None:
+        return 1
+    try:
+        start = datetime.fromisoformat(start_at)
+        end = datetime.fromisoformat(end_at)
+    except ValueError:
+        return 1
+    return max(1, (end - start).days)
+
+
 def get_period_analytics(
     days: int | None = None,
     date_from: str | None = None,
@@ -1343,6 +1456,11 @@ def get_period_analytics(
     период от 200 страниц (`_DENSITY_MIN_PAGES`), иначе значение `None`.
     Самый частый код расшифровывается русским названием узла из
     `HP_ERROR_CATEGORIES` (`top_hardware_category`, функция `error_category`).
+    Дополнительно для каждого аппарата считаются метрики
+    `compute_device_health_metrics`: `load_ratio`, `fuser_remaining_pct`,
+    `fuser_days_left`, `tier` и `rotation_hint` (плюс длина периода
+    `period_days`) — они выводятся в колонках «Нагрузка / Ротация» окна
+    «История и Дельта».
 
     Возвращает словарь с ключами `devices` (полная статистика по каждому
     аппарату), `top_usage` (до пяти аппаратов с наибольшим приростом
@@ -1362,7 +1480,8 @@ def get_period_analytics(
         events = _load_period_events(connection, event_lower, event_upper)
         device_rows = connection.execute(
             "SELECT device_key, serial_number, model, last_office_code, "
-            "last_ip FROM devices"
+            "last_ip, last_page_count, fuser_reset_pages, fuser_limit "
+            "FROM devices"
         ).fetchall()
 
     devices_meta: dict[str, dict[str, Any]] = {
@@ -1436,6 +1555,18 @@ def get_period_analytics(
                 (hardware_errors_count / page_delta) * 1000, 2
             )
 
+        # Нагрузка на аппарат и остаток ресурса печки: нормативы модели
+        # берутся из реестра `config.model_specs` (неизвестные модели
+        # регистрируются автоматически), поэтому в окне «История и Дельта»
+        # появляется блок «Нагрузка / Ротация».
+        period_days = _period_days_between(days, start_row, end_row)
+        health = compute_device_health_metrics(
+            meta,
+            page_delta,
+            period_days,
+            hardware_errors_count,
+        )
+
         devices.append(
             {
                 "device_key": device_key,
@@ -1452,6 +1583,8 @@ def get_period_analytics(
                 "top_hardware_code": top_hardware_code,
                 "top_hardware_category": error_category(top_hardware_code),
                 "location_history": list(locations),
+                "period_days": period_days,
+                **health,
             }
         )
 
@@ -1483,6 +1616,178 @@ def get_period_analytics(
         "top_usage": usage[:5],
         "top_errors": errors[:5],
     }
+
+
+def _unique_reasons(reasons: list[str]) -> list[str]:
+    """Убрать повторы причин филиала, сохранив порядок их обнаружения."""
+    return list(dict.fromkeys(reason for reason in reasons if reason))
+
+
+def get_branch_traffic_light(
+    days: int = 30,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Построить «Светофор по филиалам» по активным аппаратам парка.
+
+    Аппараты с `is_archived = 1` в оценку не попадают. Данные периода
+    (пробег, плотность ошибок, нагрузка и ресурс печки) берутся из
+    `get_period_analytics(days)`, журнал ошибок — из `device_events` с
+    отсечкой по `last_seen_at` внутри окна, состояние аппарата — из
+    `devices`.
+
+    Уровни филиала:
+
+    * `RED` (`КРИТИЧНО`) — пропущено `missed_scans >= 3` сканирований,
+      есть актуальная критичная ошибка `50./51./52.` или плотность
+      ошибок `errors_per_1k > 5.0` при пробеге от 200 страниц;
+    * `YELLOW` (`ВНИМАНИЕ`) — критичных причин нет, но есть аппарат
+      оффлайн, перегруз (`load_ratio > 1.5`), остаток печки меньше 15 %,
+      тонер ниже 15 % или замятие лотка (`13.01`, `13.B2`);
+    * `GREEN` (`НОРМА`) — все активные аппараты онлайн без причин
+      `RED`/`YELLOW`.
+
+    Каждый элемент результата содержит `office_code`, `status_color`,
+    `status_label`, `device_count`, `offline_count`, `issues_summary`
+    (краткий русский перечень причин) и `total_pages_30d` (пробег филиала
+    за окно оценки). Список отсортирован: `RED`, затем `YELLOW`, затем
+    `GREEN`, внутри уровня — по коду офиса.
+    """
+    if isinstance(days, bool) or not isinstance(days, int) or days <= 0:
+        days = 30
+
+    analytics = get_period_analytics(days=days, db_path=db_path)
+    stats: dict[str, dict[str, Any]] = {
+        str(item["device_key"]): item
+        for item in analytics.get("devices") or []
+    }
+
+    lower = (datetime.now() - timedelta(days=days)).isoformat(
+        timespec="seconds"
+    )
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        device_rows = connection.execute(
+            "SELECT device_key, last_office_code, last_status, "
+            "last_toner_black, missed_scans FROM devices "
+            "WHERE is_archived = 0 ORDER BY last_office_code, last_ip"
+        ).fetchall()
+        event_rows = connection.execute(
+            "SELECT device_key, event_code FROM device_events "
+            "WHERE last_seen_at >= ?",
+            (lower,),
+        ).fetchall()
+
+    codes_by_key: dict[str, set[str]] = {}
+    for row in event_rows:
+        code = _text_or_none(row["event_code"])
+        if code is None:
+            continue
+        codes_by_key.setdefault(str(row["device_key"]), set()).add(code)
+
+    branches: dict[str, dict[str, Any]] = {}
+    for row in device_rows:
+        device_key = str(row["device_key"])
+        office = _text_or_none(row["last_office_code"]) or _NO_OFFICE_CODE
+        branch = branches.setdefault(
+            office,
+            {
+                "device_count": 0,
+                "offline_count": 0,
+                "total_pages": 0,
+                "red": [],
+                "yellow": [],
+            },
+        )
+        branch["device_count"] += 1
+
+        online = str(row["last_status"] or "") == STATUS_ONLINE
+        if not online:
+            branch["offline_count"] += 1
+
+        stat = stats.get(device_key) or {}
+        page_delta = _int_or_none(stat.get("page_delta")) or 0
+        if page_delta > 0:
+            branch["total_pages"] += page_delta
+
+        codes = codes_by_key.get(device_key) or set()
+        missed_scans = _int_or_none(row["missed_scans"]) or 0
+        toner_black = _int_or_none(row["last_toner_black"])
+        load_ratio = float(stat.get("load_ratio") or 0.0)
+        fuser_remaining = stat.get("fuser_remaining_pct")
+        density = stat.get("errors_per_1k")
+
+        upper_codes = {code.upper() for code in codes}
+        critical_codes = sorted(
+            code
+            for code in upper_codes
+            if code.startswith(_CRITICAL_ERROR_PREFIXES)
+        )
+        tray_jams = sorted(
+            code for code in upper_codes if code in _TRAY_JAM_CODES
+        )
+
+        if missed_scans >= _TRAFFIC_RED_MISSED_SCANS:
+            branch["red"].append(f"пропуски сканирований: {missed_scans}")
+        if critical_codes:
+            branch["red"].append(
+                f"критичная ошибка: {', '.join(critical_codes)}"
+            )
+        if (
+            isinstance(density, (int, float))
+            and not isinstance(density, bool)
+            and float(density) > _TRAFFIC_RED_DENSITY
+        ):
+            density_text = f"{float(density):.2f}".replace(".", ",")
+            branch["red"].append(
+                f"плотность ошибок {density_text} / 1 000 стр."
+            )
+
+        if not online:
+            branch["yellow"].append("аппарат оффлайн")
+        if load_ratio > _TRAFFIC_YELLOW_LOAD_RATIO:
+            load_text = f"{load_ratio:.2f}".replace(".", ",")
+            branch["yellow"].append(f"перегруз, нагрузка ×{load_text}")
+        if (
+            isinstance(fuser_remaining, (int, float))
+            and not isinstance(fuser_remaining, bool)
+            and float(fuser_remaining) < _TRAFFIC_YELLOW_FUSER_PCT
+        ):
+            fuser_text = f"{float(fuser_remaining):.1f}".replace(".", ",")
+            branch["yellow"].append(f"ресурс печки {fuser_text} %")
+        if toner_black is not None and toner_black < _TRAFFIC_YELLOW_TONER:
+            branch["yellow"].append(f"тонер {toner_black} %")
+        if tray_jams:
+            branch["yellow"].append(f"замятия лотка: {', '.join(tray_jams)}")
+
+    result: list[dict[str, Any]] = []
+    for office, branch in branches.items():
+        reasons = _unique_reasons(branch["red"]) + _unique_reasons(
+            branch["yellow"]
+        )
+        if branch["red"]:
+            status_color = "RED"
+        elif branch["yellow"]:
+            status_color = "YELLOW"
+        else:
+            status_color = "GREEN"
+        result.append(
+            {
+                "office_code": office,
+                "status_color": status_color,
+                "status_label": _TRAFFIC_LABELS[status_color],
+                "device_count": int(branch["device_count"]),
+                "offline_count": int(branch["offline_count"]),
+                "issues_summary": "; ".join(reasons) or _TRAFFIC_OK_TEXT,
+                "total_pages_30d": int(branch["total_pages"]),
+            }
+        )
+
+    result.sort(
+        key=lambda item: (
+            _TRAFFIC_ORDER.get(str(item["status_color"]), 3),
+            str(item["office_code"]),
+        )
+    )
+    return result
 
 
 def list_devices(
@@ -1612,6 +1917,151 @@ def update_device_notes(
             "UPDATE devices SET notes = ? WHERE device_key = ?",
             (text, key),
         )
+
+
+def record_fuser_maintenance(
+    device_key: str,
+    db_path: Path | None = None,
+) -> bool:
+    """Отметить выполненное ТО печки и обнулить её виртуальный счётчик.
+
+    `devices.fuser_reset_pages` приравнивается к последнему известному
+    пробегу аппарата (`devices.last_page_count`, резерв — последний снимок
+    в `snapshots`), поэтому `compute_device_health_metrics` снова считает
+    ресурс печки с нуля. В комментарий `devices.notes` добавляется строка
+    `[ДД.ММ.ГГГГ] Выполнено ТО / замена печки`.
+
+    Возвращает `True`, если запись обновлена, и `False` для неизвестного
+    ключа устройства. Путь к базе берётся из аргумента либо из
+    пользовательских настроек (`load_user_settings().db_path`).
+    """
+    key = _text_or_none(device_key)
+    if key is None:
+        return False
+
+    stamp = datetime.now().strftime(_NOTE_DATE_FORMAT)
+    note_line = f"[{stamp}] {_FUSER_NOTE_TEXT}"
+
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        device = connection.execute(
+            "SELECT last_page_count, notes FROM devices WHERE device_key = ?",
+            (key,),
+        ).fetchone()
+        if device is None:
+            return False
+
+        latest_total_pages = _int_or_none(device["last_page_count"])
+        if latest_total_pages is None:
+            snapshot = connection.execute(
+                "SELECT page_count FROM snapshots WHERE device_key = ? "
+                "AND page_count IS NOT NULL ORDER BY id DESC LIMIT 1",
+                (key,),
+            ).fetchone()
+            if snapshot is not None:
+                latest_total_pages = _int_or_none(snapshot["page_count"])
+
+        notes = str(device["notes"] or "").strip()
+        updated_notes = f"{notes}\n{note_line}" if notes else note_line
+        connection.execute(
+            "UPDATE devices SET fuser_reset_pages = ?, notes = ? "
+            "WHERE device_key = ?",
+            (latest_total_pages or 0, updated_notes, key),
+        )
+    return True
+
+
+def compute_device_health_metrics(
+    device_row: Any,
+    period_pages: int | None,
+    period_days: int | None,
+    hardware_errors: int | None,
+) -> dict[str, Any]:
+    """Посчитать нагрузку аппарата и остаток ресурса печки.
+
+    Нормативы модели берутся из реестра `config.model_specs`
+    (`get_or_register_model_spec`), поэтому неизвестные модели
+    регистрируются автоматически. Индивидуальный ресурс печки
+    (`devices.fuser_limit`) имеет приоритет над нормативом модели, а
+    остаток считается от счётчика `devices.fuser_reset_pages`, который
+    обновляет процедура `record_fuser_maintenance`.
+
+    Возвращаемый словарь:
+
+    * `tier` — уровень техники (`entry`/`mid`/`enterprise`);
+    * `rec_monthly_pages` — рекомендованный месячный объём печати;
+    * `fuser_limit` — фактически используемый ресурс печки (страниц);
+    * `fuser_used` — пробег с момента последнего ТО печки;
+    * `fuser_remaining_pct` — остаток ресурса печки в процентах;
+    * `fuser_days_left` — прогноз дней до ТО печки (только при средней
+      нагрузке от 5 страниц в день, иначе `None`);
+    * `daily_pages` — средний дневной пробег за период;
+    * `monthly_est` — прогноз месячного объёма печати;
+    * `load_ratio` — отношение прогноза к рекомендованному объёму;
+    * `rotation_hint` — русская подсказка о ротации парка;
+    * `hardware_errors` — число аппаратных ошибок периода (для отчётов).
+    """
+    pages = _int_or_none(period_pages) or 0
+    if pages < 0:
+        pages = 0
+    days = _int_or_none(period_days) or 0
+    if days < 1:
+        days = 1
+    errors = _int_or_none(hardware_errors) or 0
+
+    spec = get_or_register_model_spec(
+        str(_row_value(device_row, "model", "") or "")
+    )
+    model_limit = _int_or_none(spec.get("fuser_limit")) or 0
+    device_limit = _int_or_none(_row_value(device_row, "fuser_limit", 0)) or 0
+    effective_fuser_limit = device_limit if device_limit > 0 else model_limit
+    if effective_fuser_limit <= 0:
+        # Защита от деления на ноль: без норматива ресурс считается равным
+        # одной странице, поэтому остаток печки не выходит за границы.
+        effective_fuser_limit = 1
+
+    latest_total_pages = _int_or_none(_row_value(device_row, "last_page_count"))
+    reset_pages = _int_or_none(_row_value(device_row, "fuser_reset_pages")) or 0
+    fuser_used = max(0, (latest_total_pages or 0) - reset_pages)
+    fuser_remaining_pct = round(
+        max(0.0, 100.0 * (1.0 - fuser_used / effective_fuser_limit)), 1
+    )
+
+    daily_pages = pages / max(1, days)
+    fuser_days_left: int | None = None
+    if daily_pages >= 5:
+        remaining_days = int(
+            (effective_fuser_limit - fuser_used) / daily_pages
+        )
+        fuser_days_left = max(0, remaining_days)
+
+    monthly_est = daily_pages * 30.0
+    rec_monthly_pages = _int_or_none(spec.get("rec_monthly_pages")) or 0
+    load_ratio = (
+        round(monthly_est / rec_monthly_pages, 2)
+        if rec_monthly_pages > 0
+        else 0.0
+    )
+    tier = str(spec.get("tier") or "mid")
+
+    rotation_hint = ""
+    if load_ratio > 1.5:
+        rotation_hint = "Перегруз (рекомендуется ротация)"
+    elif tier == "enterprise" and load_ratio < 0.25 and days >= 14:
+        rotation_hint = "Недогруз (кандидат на перенос)"
+
+    return {
+        "tier": tier,
+        "rec_monthly_pages": rec_monthly_pages,
+        "fuser_limit": effective_fuser_limit,
+        "fuser_used": fuser_used,
+        "fuser_remaining_pct": fuser_remaining_pct,
+        "fuser_days_left": fuser_days_left,
+        "daily_pages": round(daily_pages, 1),
+        "monthly_est": round(monthly_est, 1),
+        "load_ratio": load_ratio,
+        "rotation_hint": rotation_hint,
+        "hardware_errors": errors,
+    }
 
 
 def get_device_latest_report_data(

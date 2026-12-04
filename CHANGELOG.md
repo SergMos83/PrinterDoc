@@ -2,6 +2,10 @@
 
 Краткая история этапов (только последние 12 записей, новые — сверху).
 
+## [Stage 2.7] - 2026-12-04
+- Реестр нормативов моделей HP: seed `config/default_model_specs.json` (`tier`, `rec_monthly_pages`, `fuser_limit`) копируется в локальный `data/model_specs.json`, неизвестные модели регистрируются автоматически по токенам серий (`107`, `137`, `404`, `4003` …).
+- Виртуальный счётчик печки (`fuser_reset_pages`/`fuser_limit`, `record_fuser_maintenance`), метрики `load_ratio`/`fuser_remaining_pct`/`fuser_days_left` в колонках «Нагрузка / Ротация» и новый режим «Светофор по филиалам» (`КРИТИЧНО`/`ВНИМАНИЕ`/`НОРМА`).
+
 ## [Stage 2.6] - 2026-12-04
 - Новый коннектор `connectors/ews_sws.py` (Samsung SWS JSON) для `HP Laser MFP 137fnw`/`135w`/`HP Laser 107a`: модель, S/N, MAC, прошивка, тонер и счётчики страниц/копий/сканирований через `/sws/app/information/*.json` (HTTP → HTTPS, нормализация нестрогого JS без `eval()`), снимок в схеме `get_hp_snapshot` для смарт-слияния S/N → MAC → IP.
 - Устойчивость сети и очистка базы: `TCPConnector(ssl=False)` и фолбэк на HTTPS для EWS, ответы `401/403` дают `ONLINE` «EWS Locked (401/403)» вместо пропусков, глубокий сон определяется по открытому порту 9100 («Deep Sleep (TCP 9100)»), `NON_PRINTER_KEYWORDS` дополнен и не-принтеры удаляются через `purge_non_printer_devices()`.

@@ -1,11 +1,19 @@
 # gui/views/history_dialog.py
-"""Окно «История и Дельта»: аналитика пробега и ошибок за период.
+"""Окно «История и Дельта»: аналитика периода и светофор филиалов.
 
 Модуль содержит `HistoryAnalyticsDialog` — немодальное окно `CTkToplevel`
-с выбором периода («С прошлого скана», «За 7 дней», «За 30 дней», «За всё
-время», «Произвольный период»), компактным вводом дат в формате
-`ДД.ММ.ГГГГ`, двумя таблицами Top-5 (прирост страниц и аппаратные ошибки)
-и сортируемой таблицей полной дельты по каждому принтеру.
+с двумя режимами. В режиме «Дельта и Ошибки» доступен выбор периода
+(«С прошлого скана», «За 7 дней», «За 30 дней», «За всё время»,
+«Произвольный период»), компактный ввод дат в формате `ДД.ММ.ГГГГ`, две
+таблицы Top-5 (прирост страниц и аппаратные ошибки), сортируемая таблица
+полной дельты по каждому принтеру и колонки «Нагрузка / Ротация»
+(`load_ratio`, остаток ресурса печки и прогноз дней до ТО).
+
+Режим «Светофор по филиалам» показывает результат
+`storage.db.get_branch_traffic_light`: сортируемую таблицу с цветовой
+индикацией `КРИТИЧНО` (`RED`), `ВНИМАНИЕ` (`YELLOW`) и `НОРМА` (`GREEN`),
+кодом филиала, числом аппаратов, оффлайн-устройствами, объёмом печати за
+30 дней и русским перечнем выявленных проблем.
 
 Данные берутся из `storage.db.get_period_analytics`: коды расходных
 материалов `10.xxxx` исключены из аппаратных ошибок и показаны отдельным
@@ -35,7 +43,7 @@ from gui import theme
 from gui.views.export_dialog import ExportSuccessDialog
 from gui.views.fleet_panel import NO_VALUE
 from gui.views.kpi_cards import format_count
-from storage.db import get_period_analytics
+from storage.db import get_branch_traffic_light, get_period_analytics
 
 # Названия периодов и порядок их показа в переключателе.
 _PERIOD_PREV: str = "С прошлого скана"
@@ -50,6 +58,17 @@ _PERIODS: tuple[str, ...] = (
     _PERIOD_ALL,
     _PERIOD_CUSTOM,
 )
+
+# Режимы окна: аналитика периода и светофор филиалов.
+_MODE_DELTA: str = "Дельта и Ошибки"
+_MODE_BRANCHES: str = "Светофор по филиалам"
+_MODES: tuple[str, ...] = (_MODE_DELTA, _MODE_BRANCHES)
+
+# Окно оценки светофора филиалов в днях (фиксировано требованием этапа).
+_BRANCH_DAYS: int = 30
+
+# Приоритет статусов светофора для сортировки колонки «Статус».
+_STATUS_PRIORITY: dict[str, int] = {"RED": 0, "YELLOW": 1, "GREEN": 2}
 
 # Формат даты в полях произвольного периода.
 _DATE_FORMAT: str = "%d.%m.%Y"
@@ -91,7 +110,24 @@ _MAIN_COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("density", "Ошибок / 1 000 стр.", 140),
     ("top_code", "Частый код", 110),
     ("locations", "Локации", 110),
+    ("load", "Нагрузка", 90),
+    ("fuser_pct", "Печка, %", 85),
+    ("fuser_days", "Печка, дн.", 90),
+    ("rotation", "Ротация", 210),
 )
+
+# Колонки таблицы «Светофор по филиалам».
+_BRANCH_COLUMNS: tuple[tuple[str, str, int], ...] = (
+    ("status", "Статус", 120),
+    ("office", "Филиал", 110),
+    ("devices", "Аппаратов", 100),
+    ("offline", "Оффлайн", 95),
+    ("pages", "Печать за 30 дней", 155),
+    ("issues", "Проблемы", 640),
+)
+
+# Колонки Excel, в которых переносится длинный текст.
+_WRAP_KEYS: frozenset[str] = frozenset({"model", "locations", "rotation"})
 
 # Числовые колонки основной таблицы: ключ → поле аппарата.
 _NUMERIC_FIELDS: dict[str, str] = {
@@ -101,6 +137,9 @@ _NUMERIC_FIELDS: dict[str, str] = {
     "hardware": "hardware_errors_count",
     "consumable": "consumable_events_count",
     "density": "errors_per_1k",
+    "load": "load_ratio",
+    "fuser_pct": "fuser_remaining_pct",
+    "fuser_days": "fuser_days_left",
 }
 
 # Текстовые колонки основной таблицы: ключ → поле аппарата.
@@ -109,6 +148,7 @@ _TEXT_FIELDS: dict[str, str] = {
     "model": "model",
     "serial": "serial_number",
     "top_code": "top_hardware_code",
+    "rotation": "rotation_hint",
 }
 
 # Оформление заголовков листов Excel.
@@ -154,6 +194,41 @@ def _format_density(value: Any) -> str:
     return f"{float(value):.2f}".replace(".", ",")
 
 
+def _format_ratio(value: Any) -> str:
+    """Показать отношение прогноза нагрузки к рекомендованному объёму.
+
+    Значение `0,0` означает, что нормативы модели неизвестны, поэтому
+    выводится прочерк: пустая метрика не должна выглядеть как «нет
+    нагрузки». Дробная часть отделяется запятой.
+    """
+    if value is None or isinstance(value, bool):
+        return NO_VALUE
+    if not isinstance(value, (int, float)):
+        return NO_VALUE
+    ratio = float(value)
+    if ratio <= 0.0:
+        return NO_VALUE
+    return f"{ratio:.2f}".replace(".", ",")
+
+
+def _format_percent(value: Any) -> str:
+    """Показать остаток ресурса печки в процентах с одним знаком."""
+    if value is None or isinstance(value, bool):
+        return NO_VALUE
+    if not isinstance(value, (int, float)):
+        return NO_VALUE
+    return f"{float(value):.1f}".replace(".", ",")
+
+
+def _wrap_columns() -> frozenset[int]:
+    """Вернуть номера колонок Excel, где нужен перенос длинного текста."""
+    return frozenset(
+        index
+        for index, (key, _title, _width) in enumerate(_MAIN_COLUMNS, start=1)
+        if key in _WRAP_KEYS
+    )
+
+
 def _write_header(
     sheet: Worksheet,
     headers: tuple[str, ...],
@@ -173,28 +248,71 @@ def _write_header(
 
 
 class HistoryAnalyticsDialog(ctk.CTkToplevel):
-    """Немодальное окно «История и Дельта» с периодами, Top-5 и экспортом."""
+    """Окно «История и Дельта»: период, Top-5, светофор филиалов, экспорт."""
 
     def __init__(self, master: ctk.CTk) -> None:
-        """Создать окно, период, Top-5, основную таблицу и кнопки."""
+        """Создать окно, режимы, период, Top-5, таблицы и кнопки."""
         super().__init__(master)
         self.title("История и Дельта")
-        self.geometry("1360x800")
-        self.minsize(1180, 660)
+        self.geometry("1480x820")
+        self.minsize(1280, 700)
         self.configure(fg_color=theme.BACKGROUND)
         self.transient(master)
 
         self._data: dict[str, Any] = {}
         self._sort_column: str | None = None
         self._sort_ascending: bool = True
+        self._branches: list[dict[str, Any]] = []
+        self._branch_sort_column: str | None = None
+        self._branch_sort_ascending: bool = True
 
         self._build_header()
+        self._build_mode_switch()
+        self._delta_body = ctk.CTkFrame(self, fg_color="transparent")
+        self._delta_body.pack(fill="both", expand=True)
         self._build_period_controls()
         self._build_top_tables()
         self._build_table()
+        self._branch_body = ctk.CTkFrame(self, fg_color="transparent")
+        self._build_branch_panel()
         self._build_footer()
         self._period_switch.set(_PERIOD_7)
         self.refresh()
+
+    def _build_mode_switch(self) -> None:
+        """Создать переключатель режимов «Дельта и Ошибки» / «Светофор»."""
+        modes = ctk.CTkSegmentedButton(
+            self,
+            values=list(_MODES),
+            command=self._on_mode_change,
+            font=("Segoe UI", 11, "bold"),
+            selected_color=theme.ACCENT,
+            selected_hover_color=theme.ACCENT_HOVER,
+            unselected_color=theme.SURFACE,
+            unselected_hover_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+        )
+        modes.pack(anchor="w", padx=16, pady=(4, 2))
+        modes.set(_MODE_DELTA)
+        self._mode_switch = modes
+
+    def _on_mode_change(self, selected: str) -> None:
+        """Переключить режим окна: аналитика периода или светофор филиалов."""
+        if selected == _MODE_BRANCHES:
+            self._delta_body.pack_forget()
+            self._branch_body.pack(
+                fill="both", expand=True, before=self._footer_frame
+            )
+            self._refresh_branches()
+            return
+
+        self._branch_body.pack_forget()
+        self._delta_body.pack(fill="both", expand=True)
+        self._render()
+
+    def _in_branch_mode(self) -> bool:
+        """Проверить, что окно показывает светофор филиалов."""
+        return self._mode_switch.get() == _MODE_BRANCHES
 
     def _build_header(self) -> None:
         """Создать заголовок окна, путь к базе и кнопку «Обновить»."""
@@ -227,7 +345,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
 
     def _build_period_controls(self) -> None:
         """Создать переключатель периодов и поля произвольного диапазона."""
-        controls = ctk.CTkFrame(self, fg_color="transparent")
+        controls = ctk.CTkFrame(self._delta_body, fg_color="transparent")
         controls.pack(fill="x", padx=16, pady=(6, 2))
 
         self._period_switch = ctk.CTkSegmentedButton(
@@ -304,7 +422,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
 
     def _build_top_tables(self) -> None:
         """Создать две таблицы Top-5: пробег и аппаратные ошибки."""
-        top = ctk.CTkFrame(self, fg_color="transparent")
+        top = ctk.CTkFrame(self._delta_body, fg_color="transparent")
         top.pack(fill="x", padx=16, pady=(6, 4))
         top.grid_columnconfigure(0, weight=1, uniform="top")
         top.grid_columnconfigure(1, weight=1, uniform="top")
@@ -383,7 +501,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
     def _build_table(self) -> None:
         """Создать основную сортируемую таблицу полной дельты за период."""
         table_frame = ctk.CTkFrame(
-            self, fg_color=theme.SURFACE, corner_radius=10
+            self._delta_body, fg_color=theme.SURFACE, corner_radius=10
         )
         table_frame.pack(fill="both", expand=True, padx=16, pady=(4, 8))
         table_frame.grid_rowconfigure(0, weight=1)
@@ -417,19 +535,32 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             foreground=theme.STATUS_COLORS["OFFLINE"]["text"],
         )
         self._main_tree.grid(
-            row=0, column=0, sticky="nsew", padx=(8, 0), pady=8
+            row=0, column=0, sticky="nsew", padx=(8, 0), pady=(8, 0)
         )
 
         scrollbar = ctk.CTkScrollbar(
             table_frame, command=self._main_tree.yview
         )
-        scrollbar.grid(row=0, column=1, sticky="ns", padx=(0, 8), pady=8)
+        scrollbar.grid(
+            row=0, column=1, sticky="ns", padx=(0, 8), pady=(8, 0)
+        )
         self._main_tree.configure(yscrollcommand=scrollbar.set)
+
+        x_scrollbar = ctk.CTkScrollbar(
+            table_frame,
+            command=self._main_tree.xview,
+            orientation="horizontal",
+        )
+        x_scrollbar.grid(
+            row=1, column=0, sticky="ew", padx=(8, 0), pady=(0, 8)
+        )
+        self._main_tree.configure(xscrollcommand=x_scrollbar.set)
 
     def _build_footer(self) -> None:
         """Создать строку состояния и кнопку «Экспорт в Excel»."""
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.pack(fill="x", padx=16, pady=(0, 14))
+        self._footer_frame = footer
         ctk.CTkButton(
             footer,
             text="Экспорт в Excel",
@@ -446,6 +577,93 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             text_color=theme.TEXT_MUTED,
         )
         self._footer_status.pack(side="left")
+
+    def _build_branch_panel(self) -> None:
+        """Создать сортируемую таблицу «Светофор по филиалам»."""
+        panel = ctk.CTkFrame(
+            self._branch_body, fg_color=theme.SURFACE, corner_radius=10
+        )
+        panel.pack(fill="both", expand=True, padx=16, pady=(6, 8))
+        panel.grid_rowconfigure(2, weight=1)
+        panel.grid_columnconfigure(0, weight=1)
+
+        ctk.CTkLabel(
+            panel,
+            text="Светофор по филиалам",
+            anchor="w",
+            font=("Segoe UI", 13, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        ).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=12, pady=(10, 0)
+        )
+        ctk.CTkLabel(
+            panel,
+            text=(
+                "Окно оценки: последние 30 дней · активные аппараты без "
+                "архива · сортировка по заголовкам колонок"
+            ),
+            anchor="w",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+        ).grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 2)
+        )
+
+        self._branch_tree = ttk.Treeview(
+            panel,
+            columns=tuple(key for key, _title, _width in _BRANCH_COLUMNS),
+            show="headings",
+            selectmode="browse",
+        )
+        for key, title, width in _BRANCH_COLUMNS:
+            self._branch_tree.heading(
+                key,
+                text=title,
+                anchor="w",
+                command=lambda column=key: self._on_branch_heading_click(
+                    column
+                ),
+            )
+            self._branch_tree.column(
+                key,
+                width=width,
+                minwidth=70,
+                anchor="w",
+                stretch=key == "issues",
+            )
+        self._branch_tree.tag_configure(
+            "even", background=theme.ROW_ALTERNATE
+        )
+        self._branch_tree.tag_configure(
+            "red", foreground=theme.STATUS_COLORS["OFFLINE"]["text"]
+        )
+        self._branch_tree.tag_configure(
+            "yellow", foreground=theme.STATUS_COLORS["WARNING"]["text"]
+        )
+        self._branch_tree.tag_configure(
+            "green", foreground=theme.STATUS_COLORS["ONLINE"]["text"]
+        )
+        self._branch_tree.grid(
+            row=2, column=0, sticky="nsew", padx=(8, 0), pady=(8, 0)
+        )
+
+        scrollbar = ctk.CTkScrollbar(
+            panel, command=self._branch_tree.yview
+        )
+        scrollbar.grid(
+            row=2, column=1, sticky="ns", padx=(0, 8), pady=(8, 0)
+        )
+        self._branch_tree.configure(yscrollcommand=scrollbar.set)
+
+        x_scrollbar = ctk.CTkScrollbar(
+            panel,
+            command=self._branch_tree.xview,
+            orientation="horizontal",
+        )
+        x_scrollbar.grid(
+            row=3, column=0, sticky="ew", padx=(8, 0), pady=(0, 8)
+        )
+        self._branch_tree.configure(xscrollcommand=x_scrollbar.set)
 
     def refresh(self) -> None:
         """Перечитать аналитику выбранного периода из SQLite и обновить окно."""
@@ -469,6 +687,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             return
 
         self._data = data
+        self._refresh_branches()
         self._render()
 
     def _apply_custom_range(self) -> None:
@@ -516,13 +735,19 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
         self.refresh()
 
     def _render(self) -> None:
-        """Перерисовать Top-5, основную таблицу и строку состояния."""
+        """Перерисовать Top-5, основную таблицу и строку состояния.
+
+        Строка состояния режима «Светофор по филиалам» не перезаписывается:
+        её заполняет `_refresh_branches`, пока окно показывает светофор.
+        """
         devices = list(self._data.get("devices") or [])
         usage = list(self._data.get("top_usage") or [])
         errors = list(self._data.get("top_errors") or [])
         self._fill_usage(usage)
         self._fill_errors(errors)
         self._fill_table()
+        if self._in_branch_mode():
+            return
         self._set_footer(
             f"{self._period_switch.get()} · устройств: {len(devices)} · "
             f"в Top-5: {len(usage)} / {len(errors)}"
@@ -568,6 +793,113 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
                 ),
                 tags=tags,
             )
+
+    def _refresh_branches(self) -> None:
+        """Перечитать светофор филиалов и перерисовать его таблицу."""
+        try:
+            branches = get_branch_traffic_light(days=_BRANCH_DAYS)
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            self._set_footer(f"Светофор по филиалам: {exc}", error=True)
+            return
+
+        self._branches = branches
+        self._fill_branch_table()
+        if not self._in_branch_mode():
+            return
+
+        critical = sum(
+            1 for item in branches if item.get("status_color") == "RED"
+        )
+        attention = sum(
+            1 for item in branches if item.get("status_color") == "YELLOW"
+        )
+        self._set_footer(
+            f"Филиалов: {len(branches)} · критично: {critical} · "
+            f"внимание: {attention}"
+        )
+
+    def _fill_branch_table(self) -> None:
+        """Заполнить таблицу светофора с цветовой подсветкой статуса."""
+        self._clear_tree(self._branch_tree)
+        for index, branch in enumerate(self._sorted_branches()):
+            tags: list[str] = [
+                str(branch.get("status_color") or "GREEN").lower()
+            ]
+            if index % 2 == 1:
+                tags.append("even")
+            self._branch_tree.insert(
+                "",
+                "end",
+                values=self._branch_values(branch),
+                tags=tuple(tags),
+            )
+        self._refresh_branch_headings()
+
+    def _sorted_branches(self) -> list[dict[str, Any]]:
+        """Вернуть филиалы в порядке текущей сортировки светофора."""
+        branches = list(self._branches)
+        column = self._branch_sort_column
+        if column is None:
+            return branches
+        branches.sort(
+            key=lambda branch: self._branch_sort_value(branch, column),
+            reverse=not self._branch_sort_ascending,
+        )
+        return branches
+
+    @staticmethod
+    def _branch_sort_value(
+        branch: dict[str, Any], column: str
+    ) -> tuple[int, Any]:
+        """Собрать ключ сортировки светофора: статус, число или текст."""
+        if column == "status":
+            color = str(branch.get("status_color") or "GREEN")
+            return (0, _STATUS_PRIORITY.get(color, 3))
+        fields = {
+            "devices": "device_count",
+            "offline": "offline_count",
+            "pages": "total_pages_30d",
+        }
+        field = fields.get(column)
+        if field is not None:
+            value = branch.get(field)
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                return (1, 0.0)
+            return (0, float(value))
+        text_field = "issues_summary" if column == "issues" else "office_code"
+        text = str(branch.get(text_field) or "").strip().lower()
+        return (0, text) if text else (1, "")
+
+    def _on_branch_heading_click(self, column: str) -> None:
+        """Отсортировать таблицу светофора по колонке и перерисовать её."""
+        if self._branch_sort_column == column:
+            self._branch_sort_ascending = not self._branch_sort_ascending
+        else:
+            self._branch_sort_column = column
+            self._branch_sort_ascending = True
+        self._fill_branch_table()
+
+    def _refresh_branch_headings(self) -> None:
+        """Показать стрелку направления сортировки в заголовках светофора."""
+        for key, title, _width in _BRANCH_COLUMNS:
+            if key == self._branch_sort_column:
+                arrow = "▲" if self._branch_sort_ascending else "▼"
+                text = f"{title} {arrow}"
+            else:
+                text = title
+            self._branch_tree.heading(key, text=text)
+
+    @staticmethod
+    def _branch_values(branch: dict[str, Any]) -> tuple[str, ...]:
+        """Собрать значения шести колонок таблицы светофора."""
+        return (
+            _text(branch.get("status_label")),
+            _text(branch.get("office_code")),
+            format_count(branch.get("device_count")),
+            format_count(branch.get("offline_count")),
+            format_count(branch.get("total_pages_30d")),
+            _text(branch.get("issues_summary")),
+        )
 
     def _fill_table(self) -> None:
         """Заполнить основную таблицу с учётом текущей сортировки."""
@@ -652,7 +984,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
 
     @staticmethod
     def _device_values(device: dict[str, Any]) -> tuple[str, ...]:
-        """Собрать значения двенадцати колонок основной таблицы."""
+        """Собрать значения колонок дельты и блока «Нагрузка / Ротация»."""
         locations = ", ".join(
             str(item) for item in device.get("location_history") or []
         )
@@ -669,6 +1001,10 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             _format_density(device.get("errors_per_1k")),
             _text(device.get("top_hardware_code")),
             locations or NO_VALUE,
+            _format_ratio(device.get("load_ratio")),
+            _format_percent(device.get("fuser_remaining_pct")),
+            format_count(device.get("fuser_days_left")),
+            _text(device.get("rotation_hint")),
         )
 
     def _set_footer(self, text: str, error: bool = False) -> None:
@@ -703,6 +1039,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             headers = tuple(title for _key, title, _width in _MAIN_COLUMNS)
             widths = tuple(width for _key, _title, width in _MAIN_COLUMNS)
             _write_header(sheet, headers, widths)
+            wrap_columns = _wrap_columns()
             for row_index, device in enumerate(devices, start=2):
                 for column_index, value in enumerate(
                     self._device_values(device), start=1
@@ -712,7 +1049,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
                     )
                     cell.alignment = Alignment(
                         vertical="center",
-                        wrap_text=column_index in (3, 11),
+                        wrap_text=column_index in wrap_columns,
                     )
             sheet.auto_filter.ref = sheet.dimensions
 
