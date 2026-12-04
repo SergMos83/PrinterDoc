@@ -11,3 +11,6 @@ openpyxl>=3.1.0
 
 # GUI десктопного приложения (Этап 1.8): тёмная тема, виджеты, ttk.Treeview.
 customtkinter==6.0.0
+
+# Генерация PNG-иконок панели навигации (Этап 2.8): scripts/build_icons.py.
+pillow>=10.0

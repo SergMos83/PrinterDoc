@@ -1,57 +1,224 @@
 # gui/theme.py
-"""Тёмная тема оформления GUI PrintDoctor и стили ttk.Treeview.
+"""Двухрежимная тема оформления GUI PrintDoctor (`Light` / `Dark`).
 
-Модуль содержит палитру приложения (фон, карточки, разделители, цвета
-статусов), порог предупреждения по тонеру, вспомогательные функции выбора
-цветов и настройку стиля `ttk.Treeview` для тёмного фона.
+Модуль хранит палитру приложения строго в виде пар «светлый/тёмный» цвет
+(`(light_hex, dark_hex)`): фоны, карточки, разделители, кнопки акцента и
+бейджи статусов `ONLINE`/`WARNING`/`OFFLINE`/`ARCHIVE`. CustomTkinter сам
+выбирает нужное значение пары при переключении режима оформления, поэтому
+одни и те же константы работают в обеих темах.
+
+Дополнительно модуль умеет:
+
+* загружать PNG-иконки панели навигации в `CTkImage` (`load_icon`) с
+  безопасным откатом `None`, если файл иконки отсутствует;
+* перекрашивать `ttk.Treeview` и его заголовки при смене темы
+  (`apply_treeview_theme`), потому что ttk не понимает пары цветов;
+* возвращать разрешённые (одноцветные) значения палитры для ttk-тегов и
+  canvas-отрисовки (`resolve`, `row_colors`, `status_colors`).
 """
 
+from __future__ import annotations
+
 from tkinter import ttk
+from typing import Any
 
 import customtkinter as ctk
+from PIL import Image
 
-# Базовые цвета тёмной темы.
-BACKGROUND: str = "#1A1A1A"
-SURFACE: str = "#242424"
-BORDER: str = "#333333"
+from config.settings import ICONS_DIR
 
-# Цвета текста и акцентов.
-TEXT_PRIMARY: str = "#E5E7EB"
-TEXT_MUTED: str = "#9CA3AF"
-ACCENT: str = "#2F80ED"
-ACCENT_HOVER: str = "#1F6BD0"
+# Режимы оформления интерфейса.
+MODE_LIGHT: str = "Light"
+MODE_DARK: str = "Dark"
 
-# Цвета строк таблицы парка принтеров.
-ROW_BACKGROUND: str = "#1E1E1E"
-ROW_ALTERNATE: str = "#2A2A2A"
-ROW_SELECTED: str = "#3B4252"
-HEADER_BACKGROUND: str = "#2A2A2A"
+# Палитра приложения: (светлая тема, тёмная тема).
+BACKGROUND = ("#F1F5F9", "#0F172A")
+SURFACE = ("#FFFFFF", "#1B2436")
+SURFACE_ALT = ("#E2E8F0", "#232C40")
+BORDER = ("#CBD5E1", "#334155")
+TEXT_PRIMARY = ("#1E293B", "#F1F5F9")
+TEXT_MUTED = ("#64748B", "#94A3B8")
+ACCENT = ("#2563EB", "#3B82F6")
+ACCENT_HOVER = ("#1D4ED8", "#60A5FA")
+ON_ACCENT = ("#FFFFFF", "#FFFFFF")
+SUCCESS = ("#047857", "#34D399")
+WARNING = ("#B45309", "#FBBF24")
+DANGER = ("#B91C1C", "#F87171")
+
+# Цвета строк таблиц `ttk.Treeview`.
+ROW_BACKGROUND = ("#FFFFFF", "#1B2436")
+ROW_ALTERNATE = ("#F1F5F9", "#222B3D")
+ROW_SELECTED = ("#DBEAFE", "#334155")
+HEADER_BACKGROUND = ("#E2E8F0", "#232C40")
 
 # Порог уровня тонера (%), при котором ONLINE-принтер даёт предупреждение.
 LOW_TONER_THRESHOLD: int = 15
 
-# Палитра статусов: цвет текста и фон бейджа.
-STATUS_COLORS: dict[str, dict[str, str]] = {
-    "ONLINE": {"text": "#34D399", "bg": "#143624"},
-    "OFFLINE": {"text": "#F87171", "bg": "#3F1D24"},
-    "NO_ROUTE": {"text": "#FBBF24", "bg": "#3B2814"},
-    "WARNING": {"text": "#FBBF24", "bg": "#3B2814"},
+# Индикатор статуса в таблице реестра принтеров.
+STATUS_DOT: str = "●"
+
+# Палитра статусов: цвет текста, фон бейджа и короткая русская подпись.
+STATUS_COLORS: dict[str, dict[str, Any]] = {
+    "ONLINE": {
+        "text": ("#047857", "#34D399"),
+        "bg": ("#D1FAE5", "#143624"),
+        "label": "Онлайн",
+    },
+    "WARNING": {
+        "text": ("#B45309", "#FBBF24"),
+        "bg": ("#FEF3C7", "#3B2814"),
+        "label": "Требует ТО",
+    },
+    "OFFLINE": {
+        "text": ("#B91C1C", "#F87171"),
+        "bg": ("#FEE2E2", "#3F1D24"),
+        "label": "Офлайн",
+    },
+    "ARCHIVE": {
+        "text": ("#475569", "#94A3B8"),
+        "bg": ("#E2E8F0", "#1F2937"),
+        "label": "Архив",
+    },
 }
 
 
-def configure_appearance() -> None:
-    """Включить тёмный режим оформления CustomTkinter."""
-    ctk.set_appearance_mode("dark")
+def _mode_index(mode: str | None = None) -> int:
+    """Вернуть индекс палитры: 0 — светлая тема, 1 — тёмная.
 
-
-def status_colors(status: str) -> dict[str, str]:
+    Если режим не передан, используется текущий режим CustomTkinter,
+    поэтому разрешение цветов всегда совпадает с фактическим оформлением.
     """
-    Вернуть цвета текста и фона бейджа для статуса принтера.
+    value = mode if mode is not None else ctk.get_appearance_mode()
+    return 0 if str(value).strip().lower().startswith("light") else 1
 
-    Для неизвестного статуса используется палитра `ONLINE`, чтобы таблица
+
+def resolve(color: Any, mode: str | None = None) -> str:
+    """Разрешить пару `(светлый, тёмный)` в один цвет для выбранного режима.
+
+    Строки и `None` возвращаются без изменений: функция удобна для
+    ttk-тегов, canvas-элементов и стилей, где пара цветов недопустима.
+    """
+    if isinstance(color, (tuple, list)) and len(color) == 2:
+        return str(color[_mode_index(mode)])
+    return str(color) if color is not None else ""
+
+
+def current_mode() -> str:
+    """Вернуть текущий режим оформления (`Light` или `Dark`)."""
+    return MODE_LIGHT if _mode_index() == 0 else MODE_DARK
+
+
+def apply_appearance(mode: str) -> str:
+    """Включить светлую или тёмную тему и вернуть нормализованный режим."""
+    normalized = (
+        MODE_LIGHT
+        if str(mode).strip().lower().startswith("light")
+        else MODE_DARK
+    )
+    ctk.set_appearance_mode(normalized)
+    return normalized
+
+
+def status_colors(status: str, mode: str | None = None) -> dict[str, str]:
+    """Вернуть разрешённые цвета текста и фона бейджа статуса принтера.
+
+    Для неизвестного статуса используется палитра `ONLINE`, чтобы таблицы
     и карточки всегда оставались читаемыми.
     """
-    return STATUS_COLORS.get(status, STATUS_COLORS["ONLINE"])
+    palette = STATUS_COLORS.get(status, STATUS_COLORS["ONLINE"])
+    return {
+        "text": resolve(palette["text"], mode),
+        "bg": resolve(palette["bg"], mode),
+        "label": str(palette["label"]),
+    }
+
+
+def row_colors(mode: str | None = None) -> dict[str, str]:
+    """Вернуть разрешённые цвета строк таблицы для ttk-тегов и canvas."""
+    return {
+        "row": resolve(ROW_BACKGROUND, mode),
+        "alternate": resolve(ROW_ALTERNATE, mode),
+        "selected": resolve(ROW_SELECTED, mode),
+        "header": resolve(HEADER_BACKGROUND, mode),
+        "text": resolve(TEXT_PRIMARY, mode),
+        "muted": resolve(TEXT_MUTED, mode),
+        "border": resolve(BORDER, mode),
+        "surface": resolve(SURFACE, mode),
+        "background": resolve(BACKGROUND, mode),
+        "accent": resolve(ACCENT, mode),
+    }
+
+
+def load_icon(
+    name: str, size: tuple[int, int] = (18, 18)
+) -> ctk.CTkImage | None:
+    """Загрузить иконку панели навигации в `CTkImage` или вернуть `None`.
+
+    Иконки генерируются скриптом `scripts/build_icons.py` в двух вариантах
+    (`*_light.png` и `*_dark.png`), поэтому одна `CTkImage` сразу содержит
+    картинки для обеих тем и переключается вместе с оформлением. Если
+    файлов нет (сборка без каталога `assets/`), возвращается `None`, и
+    кнопка панели показывается без иконки — интерфейс продолжает работать.
+    """
+    light_path = ICONS_DIR / f"{name}_light.png"
+    dark_path = ICONS_DIR / f"{name}_dark.png"
+    try:
+        with Image.open(light_path) as light_source:
+            light_image = light_source.convert("RGBA").copy()
+        with Image.open(dark_path) as dark_source:
+            dark_image = dark_source.convert("RGBA").copy()
+    except (OSError, ValueError):
+        return None
+    return ctk.CTkImage(
+        light_image=light_image, dark_image=dark_image, size=size
+    )
+
+
+def apply_treeview_theme(style: ttk.Style, mode: str) -> None:
+    """Перекрасить `ttk.Treeview` и заголовки под выбранную тему.
+
+    Вызывается при старте приложения и при каждом переключении
+    «Светлая»/«Тёмная» в окне «Настройки»: тема `clam` — единственная,
+    которая стабильно принимает цвета фона и заголовков в Windows.
+    Высота строки — 28 px, шрифт строк — 11 pt, заголовок — 11 pt полужирный.
+    """
+    index = _mode_index(mode)
+    style.theme_use("clam")
+
+    style.configure(
+        "Treeview",
+        background=ROW_BACKGROUND[index],
+        fieldbackground=ROW_BACKGROUND[index],
+        foreground=TEXT_PRIMARY[index],
+        bordercolor=BORDER[index],
+        borderwidth=0,
+        relief="flat",
+        rowheight=28,
+        font=("Segoe UI", 11),
+    )
+    style.map(
+        "Treeview",
+        background=[
+            ("selected", ROW_SELECTED[index]),
+            ("active", ROW_ALTERNATE[index]),
+        ],
+        foreground=[("selected", TEXT_PRIMARY[index])],
+    )
+    style.configure(
+        "Treeview.Heading",
+        background=HEADER_BACKGROUND[index],
+        foreground=TEXT_MUTED[index],
+        bordercolor=BORDER[index],
+        borderwidth=0,
+        relief="flat",
+        padding=(8, 6),
+        font=("Segoe UI", 11, "bold"),
+    )
+    style.map(
+        "Treeview.Heading",
+        background=[("active", BORDER[index])],
+        relief=[("pressed", "flat"), ("active", "flat")],
+    )
 
 
 def is_warning_state(
@@ -60,8 +227,7 @@ def is_warning_state(
     has_jam: bool,
     new_errors: list[str],
 ) -> bool:
-    """
-    Определить, нужно ли показывать принтер в статусе `WARNING`.
+    """Определить, нужно ли показывать принтер в статусе `WARNING`.
 
     Предупреждение выставляется только для ONLINE-принтера, если выполнено
     хотя бы одно условие: уровень чёрного тонера ниже `LOW_TONER_THRESHOLD`,
@@ -77,53 +243,3 @@ def is_warning_state(
     if toner_black is not None and toner_black < LOW_TONER_THRESHOLD:
         return True
     return False
-
-
-def configure_treeview_style() -> None:
-    """
-    Настроить стиль `ttk.Treeview` под тёмную тему.
-
-    Используется тема `clam` (единственная, которая стабильно принимает
-    цвета фона и заголовков в Windows): фон строк `#1E1E1E`, чередование и
-    наведение `#2A2A2A`, выделение `#3B4252`, аккуратный заголовок без
-    объёмной рамки. Основной шрифт строк — 11 pt, заголовок — 11 pt полужирный,
-    высота строки — 28 px для читаемости на 16-дюймовых экранах. Вызывается
-    после создания главного окна.
-    """
-    style = ttk.Style()
-    style.theme_use("clam")
-
-    style.configure(
-        "Treeview",
-        background=ROW_BACKGROUND,
-        fieldbackground=ROW_BACKGROUND,
-        foreground=TEXT_PRIMARY,
-        bordercolor=BORDER,
-        borderwidth=0,
-        relief="flat",
-        rowheight=28,
-        font=("Segoe UI", 11),
-    )
-    style.map(
-        "Treeview",
-        background=[
-            ("selected", ROW_SELECTED),
-            ("active", ROW_ALTERNATE),
-        ],
-        foreground=[("selected", "#FFFFFF")],
-    )
-    style.configure(
-        "Treeview.Heading",
-        background=HEADER_BACKGROUND,
-        foreground=TEXT_MUTED,
-        bordercolor=BORDER,
-        borderwidth=0,
-        relief="flat",
-        padding=(8, 6),
-        font=("Segoe UI", 11, "bold"),
-    )
-    style.map(
-        "Treeview.Heading",
-        background=[("active", BORDER)],
-        relief=[("pressed", "flat"), ("active", "flat")],
-    )

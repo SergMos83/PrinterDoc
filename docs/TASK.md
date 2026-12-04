@@ -1,52 +1,57 @@
-# TASK: Stage 2.7 — Model Specs Registry (`default_model_specs.json`), Fuser Lifecycle & Branch Traffic Light
+# TASK: Stage 2.8 — Sidebar UI Redesign, Native Canvas Analytics & Unified Printer Card
 
 ## Objective
-Add a pre-populated HP model specification registry (`config/default_model_specs.json` -> `data/model_specs.json`), virtual fuser lifecycle tracking in SQLite, load imbalance detection (`load_ratio`), and a "Светофор по филиалам" (Branch Traffic Light) view in the analytics dialog.
+Refactor the desktop GUI from scattered modal dialogs into a modern, theme-aware (`Light`/`Dark`) single-window application with a left navigation sidebar, 4 core views (`Реестр принтеров`, `Сканер и Стенд`, `Аналитика и Отчёты`, `Настройки`), native `CTkCanvas` visualizations, auto-generated `Pillow` icons, and a unified `PrinterCardDialog`.
 
 ## Strict Rules
 1. Language: All Python docstrings, comments, and UI labels MUST be in **Russian**.
-2. Verification: Do NOT write temporary test scripts and do NOT launch the GUI. Verify changes ONLY via `python -m py_compile` on all modified/created files.
+2. Verification: Do NOT write temporary test scripts and do NOT launch the GUI. You MAY run `python scripts/build_icons.py` once to generate `assets/icons/*.png`. Verify all Python files ONLY via `python -m py_compile`.
 3. Output: Do NOT dump full file contents in chat. Output only the list of modified/created files and a brief summary.
-4. Git & Changelog (`docs/RULES.md` #10): Ensure `data/model_specs.json` is listed in `.gitignore` (while `config/default_model_specs.json` IS tracked in Git). Prepend 1–2 Russian bullet lines to `CHANGELOG.md` (keep max 12 latest entries), verify `git status --short` contains no sensitive/ignored files (`data/offices.csv`, `data/user_settings.json`, `data/model_specs.json`, `data/*.db`, `reports/*`), then run `git add -A`, `git commit -m "feat(stage-2.7): model specs registry, fuser counter, branch traffic light"`, and `git push`.
+4. Git & Changelog (`docs/RULES.md` #10): Track `assets/icons/*.png` in Git. Prepend 1–2 Russian bullet lines to `CHANGELOG.md` (keep max 12 latest entries), verify `git status --short` contains no sensitive/ignored files (`data/offices.csv`, `data/user_settings.json`, `data/model_specs.json`, `data/*.db`, `reports/*`), then run `git add -A`, `git commit -m "feat(stage-2.8): sidebar UI redesign, canvas analytics, printer card"`, and `git push`.
 
 ## Before Coding
-Read `config/settings.py`, `storage/db.py`, `connectors/registry.py`, `gui/views/history_dialog.py`, and `.gitignore` to align schema, path resolution (`APP_DIR`), and UI conventions.
+Read `config/settings.py`, `config/user_settings.py`, `storage/db.py`, `connectors/collector.py`, `connectors/registry.py`, `connectors/raw_print.py`, `gui/app.py`, and existing `gui/views/*.py` to preserve all backend integrations and signatures.
 
 ## Requirements
 
-### 1. Pre-Populated & Self-Learning Model Specs (`config/default_model_specs.json`, `config/model_specs.py`, `data/model_specs.json`)
-- Create tracked seed file `config/default_model_specs.json` containing realistic HP norms (`tier`, `rec_monthly_pages`, `fuser_limit`) for common models:
-  - `HP Laser 107a` / `HP Laser MFP 135w` / `HP Laser MFP 137fnw`: `{"tier": "entry", "rec_monthly_pages": 1500, "fuser_limit": 40000}`
-  - `HP LaserJet Pro M1214nfh MFP` / `HP LaserJet M1536dnf MFP`: `{"tier": "mid", "rec_monthly_pages": 3000, "fuser_limit": 80000}`
-  - `HP LaserJet Pro M402dn` / `M404dn` / `M426fdn` / `M428fdn` / `4003dn` / `4103fdw`: `{"tier": "mid", "rec_monthly_pages": 4500, "fuser_limit": 100000}`
-  - `HP LaserJet Pro MFP M521dn` / `M501dn` / `M506dn` / `M507dn` / `M527dn` / `M528dn`: `{"tier": "enterprise", "rec_monthly_pages": 12000, "fuser_limit": 225000}`
-  - `HP LaserJet Enterprise M607dn` / `M608dn` / `E52645`: `{"tier": "enterprise", "rec_monthly_pages": 20000, "fuser_limit": 225000}`
-- Create `config/model_specs.py`:
-  - Resolve `DEFAULT_MODEL_SPECS_PATH = APP_DIR / "config" / "default_model_specs.json"` and `MODEL_SPECS_PATH = DATA_DIR / "model_specs.json"`.
-  - On first access, if `data/model_specs.json` does not exist, copy `config/default_model_specs.json` into `data/model_specs.json`.
-  - Implement `get_or_register_model_spec(model_name: str) -> dict[str, Any]` (thread-safe JSON read/write):
-    1. Match exact key (case-insensitive) or substring token (e.g., `521`, `137`, `1536`, `135`, `107`, `404`, `428`, `4003`) against loaded specs.
-    2. If an unknown model appears, classify via HP series heuristics (`entry`: `107/135/137/M111/M141/M15/M28`, `enterprise`: `M501/M506/M507/M521/M527/M528/M607/M608/E526`, `mid`: default), append it to `data/model_specs.json`, and return the spec.
-- Add `data/model_specs.json` to `.gitignore`.
+### 1. Theme System & Icon Generator (`gui/theme.py`, `scripts/build_icons.py`, `config/settings.py`)
+- In `config/settings.py`, define `ASSETS_DIR = APP_DIR / "assets"` and `ICONS_DIR = ASSETS_DIR / "icons"`.
+- Create `scripts/build_icons.py` using `Pillow` (`PIL.Image`, `PIL.ImageDraw`) to generate crisp `20x20` px minimalist line icons in two color variants (`*_light.png` dark stroke `#1E293B` for light theme, `*_dark.png` light stroke `#F1F5F9` for dark theme) inside `assets/icons/`:
+  - `registry`, `scanner`, `analytics`, `settings`, `search`, `export`, `stop`, `refresh`, `wrench`, `archive`, `printer`, `folder`.
+  - Run `python scripts/build_icons.py` to generate the PNG files.
+- Create `gui/theme.py`:
+  - Define color palette strictly as `(light_hex, dark_hex)` tuples (backgrounds, cards, borders, primary/accent buttons, status badges `ONLINE`/`WARNING`/`OFFLINE`/`ARCHIVE`).
+  - Provide `load_icon(name: str, size: tuple[int, int] = (18, 18)) -> ctk.CTkImage | None` with safe fallback if an icon is missing.
+  - Provide `apply_treeview_theme(style: ttk.Style, mode: str)` to dynamically restyle `ttk.Treeview` and headings whenever the user toggles Light/Dark mode.
 
-### 2. Virtual Fuser Counter & Load Metrics (`storage/db.py`)
-- Add safe SQLite schema migration in `init_db()` adding `fuser_reset_pages INTEGER DEFAULT 0` and `fuser_limit INTEGER DEFAULT 0` to `devices`.
-- Implement `record_fuser_maintenance(device_id: int) -> bool`: sets `fuser_reset_pages` to the device's latest `total_pages` and appends a Russian timestamped note (`[ДД.ММ.ГГГГ] Выполнено ТО / замена печки`) to `devices.notes`.
-- Implement helper `compute_device_health_metrics(device_row, period_pages, period_days, hardware_errors) -> dict[str, Any]`:
-  - Resolves `spec = get_or_register_model_spec(model)`.
-  - `effective_fuser_limit = device.fuser_limit or spec["fuser_limit"]`.
-  - `fuser_used = max(0, latest_total_pages - device.fuser_reset_pages)`.
-  - `fuser_remaining_pct = round(max(0.0, 100.0 * (1.0 - fuser_used / effective_fuser_limit)), 1)`.
-  - `daily_pages = period_pages / max(1, period_days)`; `fuser_days_left = int((effective_fuser_limit - fuser_used) / daily_pages)` if `daily_pages >= 5` else `None`.
-  - `monthly_est = daily_pages * 30.0`; `load_ratio = round(monthly_est / spec["rec_monthly_pages"], 2)` if `spec["rec_monthly_pages"] > 0` else `0.0`.
-  - `rotation_hint`: `"Перегруз (рекомендуется ротация)"` if `load_ratio > 1.5`, `"Недогруз (кандидат на перенос)"` if `spec["tier"] == "enterprise" and load_ratio < 0.25 and period_days >= 14`, else `""`.
+### 2. Main Window & Left Sidebar Navigation (`gui/app.py`)
+- Replace old button bar + big raw log text box with a ~210 px left sidebar (`PrintDoctor`, version badge, 4 navigation buttons with icons: **«Реестр принтеров»**, **«Сканер и Стенд»**, **«Аналитика и Отчёты»**, **«Настройки»**) and a main content container switching frames without opening extra top-level windows.
+- Add a compact clickable bottom status bar showing current task/progress; clicking it opens a lightweight log viewer dialog (`ScanLogDialog`) with the raw output of the last scan.
+- Implement global cancellation (`threading.Event` / `asyncio` cancel flag) shared across all scanning modes so any active Start button turns into **«Остановить»** during execution and safely stops scanning while saving already collected snapshots.
 
-### 3. Branch Traffic Light & Analytics View (`storage/db.py`, `gui/views/history_dialog.py`)
-- In `storage/db.py`, add `get_branch_traffic_light(days: int = 30) -> list[dict[str, Any]]` grouping active (non-archived) devices by `office_code`:
-  - **RED (`КРИТИЧНО`):** any device with `missed_scans >= 3`, active/recent critical error (`50.`, `51.`, `52.`), or `errors_per_1k > 5.0` (with `period_pages >= 200`).
-  - **YELLOW (`ВНИМАНИЕ`):** no RED triggers, but any device has `load_ratio > 1.5`, `fuser_remaining_pct < 15.0`, `toner_level < 15`, or tray jam errors (`13.01`, `13.B2`).
-  - **GREEN (`НОРМА`):** all active devices online without RED/YELLOW triggers.
-  - Return per-branch summary: `office_code`, `status_color` (`RED`/`YELLOW`/`GREEN`), `status_label`, `device_count`, `offline_count`, `issues_summary` (concise Russian list of reasons), and `total_pages_30d`.
-- In `gui/views/history_dialog.py`:
-  - Add a segmented tab/mode switch at the top: **«Дельта и Ошибки»** (existing period analytics + new `Нагрузка / Ротация` info) and **«Светофор по филиалам»**.
-  - In **«Светофор по филиалам»**, display a sortable table with color-coded status indicator (`КРИТИЧНО`, `ВНИМАНИЕ`, `НОРМА`), branch code, device count, offline count, 30-day print volume, and Russian summary of detected issues.
+### 3. Four Core Views (`gui/views/registry_view.py`, `scanner_view.py`, `analytics_view.py`, `settings_view.py`)
+- **`registry_view.py` (Реестр принтеров — Default Landing View):**
+  - Top row of 4 KPI cards: `Всего устройств`, `Онлайн`, `Требуют ТО / Ошибки`, `Офлайн / Архив`.
+  - Action & filter bar: **«Обновить базу»** button (polls only active non-archived `last_ip` records from SQLite without subnet sweeping), **«Экспорт в Excel»**, live search input, and filter pills (`Все`, `Требуют ТО`, `Офлайн`, `Архив`).
+  - Sortable `ttk.Treeview` showing status indicator dot + label, `Филиал / Город`, `Модель`, `IP / S/N`, `Пробег (+дельта)`, `Ошибки / 1000 стр.`, `Ресурс печки` (text bar + `%`), and `Заметка` (`notes`). Double-click opens `PrinterCardDialog`.
+- **`scanner_view.py` (Сканер и Стенд):**
+  - Mode A (**«Корпоративный поиск»**): office/subnet multi-select from `offices.csv`, custom IP/range input, `Deep Scan (1–254)` checkbox, saves results to SQLite.
+  - Mode B (**«Локальный стенд / Прямое подключение»**): fast probe without long jitter (auto-detects local subnet or APIPA `169.254.x.x`), checkbox **«Сохранять в общую базу»** unchecked by default; when unchecked, opens `PrinterCardDialog` directly with ephemeral scan data without polluting SQLite.
+- **`analytics_view.py` (Аналитика и Отчёты — No matplotlib, pure CTkCanvas/CTkProgressBar):**
+  - Top bar: period presets (`1 день`, `7 дней`, `30 дней`), custom `ДД.ММ.ГГГГ` range + **«Применить»**, and **«Экспорт в Excel»**.
+  - **Tier 1 (Visual Summaries):**
+    - Two side-by-side summary cards (50%/50% width): Left card **«Всего напечатано за период»** (total pages + proportional bar `Топ-5 офисов: X% • Остальные N принтеров: Y%`); Right card **«Всего критических ошибок за период»** (total hardware errors excluding `10.xxxx`/`41.03` + proportional category bar `Замятия: X% • Печка: Y% • Сканер/Лазер: Z%`).
+    - **«Светофор здоровья филиалов»** summary strip + expandable/switchable branch table (`Красный` / `Жёлтый` / `Зелёный`).
+    - Two horizontal bar blocks side-by-side: **«Лидеры печати (Топ-5 + Остальные)»** and **«Лидеры поломкогенерации (Топ-5 + Остальные)»** drawn via `CTkCanvas` / `CTkProgressBar`.
+  - **Tier 2 (Fleet Wear & Load Table):**
+    - Sortable `ttk.Treeview` for the selected period (`Филиал / Город`, `Модель`, `Пробег за период (Δ)`, `Ср. в день`, `Нагрузка (%)`, `Крит. ошибки`, `Ошибок / 1000 стр.`, `Износ печки (%)`). Double-clicking any row or Top-5 item opens `PrinterCardDialog`.
+- **`settings_view.py` (Настройки):**
+  - Theme selector (**Светлая / Тёмная**) persisted in `data/user_settings.json` with immediate live UI + `Treeview` restyling, SQLite path display, scan delay/timeout controls, and `offices.csv` import button.
+
+### 4. Unified Printer Card & Post-Export UX (`gui/views/printer_card_dialog.py`)
+- Create `PrinterCardDialog(ctk.CTkToplevel)` usable both for persisted DB devices (`device_key`) and ephemeral bench scan snapshots (`snapshot_dict`):
+  - Displays passport (`Модель`, `S/N`, `MAC`, `IP`, `Филиал`, `Адрес`, `Телефон`), consumable `CTkProgressBar` levels, wear analytics (daily pages, load ratio, fuser remaining `%` and days left), and decoded recent hardware errors.
+  - Editable `notes` textbox with **«Сохранить заметку»** button.
+  - **«Выполнено ТО / Замена печки»** button calling `record_fuser_maintenance(device_key)` and refreshing displayed fuser stats and notes immediately.
+  - Action buttons: **«Открыть EWS в браузере»**, **«Печать сервисного листа (RAW 9100)»**, and **«Сохранить паспорт (HTML)»** (generates clean standalone HTML passport in `reports/` and offers **«Открыть файл»** / **«Открыть папку»**).
+- Ensure every Excel or HTML export across the app displays a post-export dialog/banner with **«Открыть файл»** (`os.startfile`) and **«Открыть папку»** (`subprocess.Popen(["explorer", "/select,", path])`).

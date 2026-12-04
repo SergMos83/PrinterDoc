@@ -1,0 +1,1169 @@
+# gui/views/printer_card_dialog.py
+"""Универсальная карточка принтера `PrinterCardDialog`.
+
+Окно работает в двух режимах:
+
+1. **Устройство из базы** (`device_key`) — паспорт, телеметрия и заметки
+   читаются из SQLite (`list_devices`, `get_device_latest_report_data`),
+   правка комментария сохраняется через `update_device_notes`, а кнопка
+   «Выполнено ТО / Замена печки» вызывает `record_fuser_maintenance`.
+2. **Снимок со стенда** (`snapshot` + `events`) — карточка показывает
+   данные прямого подключения, ничего не записывая в общую базу.
+
+Окно выводит паспорт (`Модель`, `S/N`, `MAC`, `IP`, `Филиал`, `Адрес`,
+`Телефон`), уровни расходных материалов, аналитику износа (дневной пробег,
+коэффициент нагрузки, остаток ресурса печки и прогноз дней до ТО) и
+расшифрованный журнал аппаратных ошибок. Действия: «Открыть EWS в
+браузере», «Печать сервисного листа (RAW 9100)» и «Сохранить паспорт
+(HTML)» — после сохранения HTML показывается баннер с кнопками
+«Открыть файл» и «Открыть папку».
+"""
+
+from __future__ import annotations
+
+import html
+import os
+import sqlite3
+import subprocess
+import webbrowser
+from collections.abc import Callable, Coroutine
+from concurrent.futures import Future
+from datetime import datetime
+from pathlib import Path
+from tkinter import ttk
+from typing import Any
+
+import customtkinter as ctk
+
+from config.error_codes import resolve_error_code
+from config.user_settings import load_user_settings
+from connectors.raw_print import send_raw_print
+from connectors.registry import OfficeLocation, load_offices_table
+from gui import theme
+from reporting.builder import build_printer_report
+from storage.db import (
+    compute_device_health_metrics,
+    get_device_latest_report_data,
+    get_period_analytics,
+    list_devices,
+    record_fuser_maintenance,
+    update_device_notes,
+)
+
+# Прочерк для пустых значений карточки.
+NO_VALUE: str = "—"
+
+# Окно карточки и период аналитики износа (дней).
+_WINDOW_SIZE: str = "960x820"
+_ANALYTICS_DAYS: int = 30
+
+# Период опроса готовности фоновой печати, мс.
+_POLL_DELAY_MS: int = 120
+
+# Сколько последних ошибок журнала показывать в карточке.
+_MAX_ERRORS: int = 30
+
+# Префиксы критичных кодов: замятия, ошибки печки, лазера и сканера.
+_CRITICAL_PREFIXES: tuple[str, ...] = ("13.", "30.", "50.", "51.", "52.")
+
+# Поля паспорта и блока износа для standalone HTML-паспорта.
+_PASSPORT_HTML_FIELDS: tuple[tuple[str, str], ...] = (
+    ("model", "Модель"),
+    ("serial", "Серийный номер"),
+    ("mac", "MAC-адрес"),
+    ("ip", "IP-адрес"),
+    ("office", "Филиал / Город"),
+    ("address", "Адрес"),
+    ("phone", "Телефон"),
+    ("firmware", "Прошивка"),
+)
+_WEAR_HTML_FIELDS: tuple[tuple[str, str], ...] = (
+    ("daily", "Средний пробег в день"),
+    ("monthly", "Прогноз в месяц"),
+    ("load", "Нагрузка к нормативу"),
+    ("tier", "Класс техники"),
+    ("fuser_pct", "Остаток ресурса печки"),
+    ("fuser_days", "Дней до ТО печки"),
+    ("fuser_used", "Пробег с последнего ТО"),
+    ("hint", "Рекомендация"),
+)
+
+# Идентификаторы чёрного картриджа в снимке состояния.
+_BLACK_KEYS: tuple[str, ...] = ("black", "k", "blk")
+
+# Читаемые названия расходных материалов по коду в снимке.
+_CONSUMABLE_LABELS: dict[str, str] = {
+    "black": "Чёрный картридж",
+    "k": "Чёрный картридж",
+    "cyan": "Голубой картридж",
+    "c": "Голубой картридж",
+    "magenta": "Пурпурный картридж",
+    "m": "Пурпурный картридж",
+    "yellow": "Жёлтый картридж",
+    "y": "Жёлтый картридж",
+    "drum": "Фотобарабан",
+}
+
+
+def _text(value: Any) -> str:
+    """Вернуть строку значения или прочерк для пустых данных."""
+    if value is None:
+        return NO_VALUE
+    text = str(value).strip()
+    return text or NO_VALUE
+
+
+def _format_count(value: Any) -> str:
+    """Отформатировать счётчик с пробелами между тысячами."""
+    if value is None or isinstance(value, bool):
+        return NO_VALUE
+    if not isinstance(value, (int, float)):
+        return NO_VALUE
+    return f"{int(value):,}".replace(",", " ")
+
+
+def _format_decimal(value: Any, digits: int = 1) -> str:
+    """Показать дробное число с запятой в качестве разделителя."""
+    if value is None or isinstance(value, bool):
+        return NO_VALUE
+    if not isinstance(value, (int, float)):
+        return NO_VALUE
+    return f"{float(value):.{digits}f}".replace(".", ",")
+
+
+def _snapshot_pages(snapshot: dict[str, Any]) -> int | None:
+    """Достать счётчик страниц из снимка либо из блока `usage`."""
+    value = snapshot.get("page_count")
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        usage = snapshot.get("usage")
+        value = usage.get("total_pages") if isinstance(usage, dict) else None
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return int(value)
+
+
+def _snapshot_toner(snapshot: dict[str, Any]) -> int | None:
+    """Достать уровень чёрного тонера (в процентах) из снимка."""
+    toner = snapshot.get("toner") or {}
+    if not isinstance(toner, dict):
+        return None
+    for consumable_id, info in toner.items():
+        if str(consumable_id).strip().lower() not in _BLACK_KEYS:
+            continue
+        level = info.get("level") if isinstance(info, dict) else info
+        if isinstance(level, bool) or not isinstance(level, (int, float)):
+            continue
+        return int(level)
+    return None
+
+
+def _toner_state(info: Any) -> str:
+    """Вернуть состояние расходного материала из снимка (или прочерк)."""
+    if isinstance(info, dict):
+        return str(info.get("state") or "").strip() or NO_VALUE
+    return NO_VALUE
+
+
+def _sanitize(value: Any) -> str:
+    """Очистить фрагмент имени файла от недопустимых символов Windows."""
+    text = str(value or "").strip()
+    cleaned = "".join(
+        "_" if char in '<>:"/\\|?*' or char.isspace() else char for char in text
+    )
+    return cleaned.strip("._") or "na"
+
+
+def _format_timestamp(value: Any) -> str:
+    """Показать отметку ISO-8601 в формате `ДД.ММ.ГГГГ ЧЧ:ММ`."""
+    text = _text(value)
+    if text == NO_VALUE:
+        return NO_VALUE
+    return text.replace("T", " ")[:16]
+
+
+class PrinterCardDialog(ctk.CTkToplevel):
+    """Карточка принтера: паспорт, расходники, износ, ошибки и заметки."""
+
+    def __init__(
+        self,
+        master: ctk.CTk | ctk.CTkToplevel,
+        device_key: str | None = None,
+        snapshot: dict[str, Any] | None = None,
+        events: list[dict[str, Any]] | None = None,
+        submit_coroutine: (
+            Callable[
+                [Coroutine[Any, Any, tuple[bool, str]]],
+                Future[tuple[bool, str]],
+            ]
+            | None
+        ) = None,
+        on_changed: Callable[[], None] | None = None,
+    ) -> None:
+        """Создать карточку устройства из базы либо по снимку стенда.
+
+        `device_key` включает режим устройства из SQLite (заметки и ТО
+        сохраняются), `snapshot`/`events` — режим эфемерного снимка со
+        стенда. `submit_coroutine` передаёт корутину прямой печати в цикл
+        событий приложения, `on_changed` уведомляет представление об
+        изменении базы (после сохранения заметки или отметки о ТО).
+        """
+        super().__init__(master)
+        self._device_key = str(device_key or "").strip() or None
+        self._snapshot: dict[str, Any] = dict(snapshot or {})
+        self._events: list[dict[str, Any]] = list(events or [])
+        self._submit_coroutine = submit_coroutine
+        self._on_changed = on_changed
+        self._device: dict[str, Any] = {}
+        self._office: OfficeLocation | None = None
+        self._stats: dict[str, Any] = {}
+        self._print_future: Future[tuple[bool, str]] | None = None
+        self._export_banner: ctk.CTkFrame | None = None
+        self._ip: str = ""
+
+        self.title("Карточка принтера")
+        self.geometry(_WINDOW_SIZE)
+        self.minsize(820, 640)
+        self.configure(fg_color=theme.BACKGROUND)
+        self.transient(master)
+
+        error = self._load_data()
+        self._build_header()
+        self._build_body()
+        self._fill()
+        if error is not None:
+            self._set_status(error, error=True)
+
+    def _load_data(self) -> str | None:
+        """Прочитать устройство из базы или подготовить снимок стенда.
+
+        Возвращает текст ошибки чтения SQLite (`None` при успехе), чтобы
+        карточка показала причину, а не пустые поля.
+        """
+        if self._device_key is not None:
+            try:
+                stored = get_device_latest_report_data(self._device_key)
+                devices = list_devices(include_archived=True)
+                analytics = get_period_analytics(days=_ANALYTICS_DAYS)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                return f"База принтеров: {exc}"
+
+            self._device = next(
+                (
+                    item
+                    for item in devices
+                    if str(item.get("device_key")) == self._device_key
+                ),
+                {},
+            )
+            self._stats = next(
+                (
+                    item
+                    for item in analytics.get("devices") or []
+                    if str(item.get("device_key")) == self._device_key
+                ),
+                {},
+            )
+            if stored is not None:
+                ip, snapshot, events = stored
+                self._ip = ip
+                if not self._snapshot:
+                    self._snapshot = snapshot
+                if not self._events:
+                    self._events = events
+            else:
+                self._ip = str(self._device.get("last_ip") or "").strip()
+
+        if not self._ip:
+            self._ip = self._snapshot_ip()
+        self._office = self._find_office()
+        return None
+
+    def _build_header(self) -> None:
+        """Создать заголовок карточки: модель, адрес и бейдж статуса."""
+        header = ctk.CTkFrame(self, fg_color=theme.SURFACE, corner_radius=0)
+        header.pack(fill="x")
+
+        line = ctk.CTkFrame(header, fg_color="transparent")
+        line.pack(fill="x", padx=16, pady=(12, 0))
+        self._title_label = ctk.CTkLabel(
+            line,
+            text=NO_VALUE,
+            anchor="w",
+            font=("Segoe UI", 18, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        )
+        self._title_label.pack(side="left")
+
+        self._status_badge = ctk.CTkLabel(
+            line,
+            text="",
+            width=120,
+            height=26,
+            corner_radius=13,
+            font=("Segoe UI", 11, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+            fg_color=theme.SURFACE_ALT,
+        )
+        self._status_badge.pack(side="right")
+
+        self._subtitle_label = ctk.CTkLabel(
+            header,
+            text="",
+            anchor="w",
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+        )
+        self._subtitle_label.pack(fill="x", padx=18, pady=(0, 10))
+
+    def _card(self, title: str) -> ctk.CTkFrame:
+        """Создать карточку-секцию с заголовком и вернуть её контейнер."""
+        card = ctk.CTkFrame(self._body, fg_color=theme.SURFACE, corner_radius=10)
+        card.pack(fill="x", padx=16, pady=(0, 10))
+        card.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            card,
+            text=title,
+            anchor="w",
+            font=("Segoe UI", 13, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        ).grid(
+            row=0,
+            column=0,
+            columnspan=2,
+            sticky="w",
+            padx=14,
+            pady=(10, 6),
+        )
+        return card
+
+    def _build_body(self) -> None:
+        """Создать прокручиваемую область карточки и её секции."""
+        self._body = ctk.CTkScrollableFrame(self, fg_color=theme.BACKGROUND)
+        self._body.pack(fill="both", expand=True, pady=(10, 0))
+
+        self._build_passport()
+        self._build_consumables()
+        self._build_wear()
+        self._build_errors()
+        self._build_notes()
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(fill="x", padx=16, pady=(0, 14))
+        self._footer = footer
+        self._status_label = ctk.CTkLabel(
+            footer,
+            text="",
+            anchor="w",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+        )
+        self._status_label.pack(side="left")
+        ctk.CTkButton(
+            footer,
+            text="Закрыть",
+            width=120,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self.destroy,
+        ).pack(side="right")
+        self._build_actions(footer)
+
+    def _build_passport(self) -> None:
+        """Создать блок паспорта устройства: модель, номера и контакты."""
+        card = self._card("Паспорт устройства")
+        self._passport_labels: dict[str, ctk.CTkLabel] = {}
+        fields = (
+            ("model", "Модель"),
+            ("serial", "Серийный номер"),
+            ("mac", "MAC-адрес"),
+            ("ip", "IP-адрес"),
+            ("office", "Филиал / Город"),
+            ("address", "Адрес"),
+            ("phone", "Телефон"),
+            ("firmware", "Прошивка"),
+        )
+        for index, (key, title) in enumerate(fields):
+            row = 1 + index // 2
+            column = (index % 2) * 2
+            ctk.CTkLabel(
+                card,
+                text=f"{title}:",
+                anchor="w",
+                width=140,
+                font=("Segoe UI", 11),
+                text_color=theme.TEXT_MUTED,
+            ).grid(row=row, column=column, sticky="w", padx=(14, 6), pady=3)
+            label = ctk.CTkLabel(
+                card,
+                text=NO_VALUE,
+                anchor="w",
+                justify="left",
+                font=("Segoe UI", 11),
+                text_color=theme.TEXT_PRIMARY,
+                wraplength=320,
+            )
+            label.grid(
+                row=row,
+                column=column + 1,
+                sticky="w",
+                padx=(0, 14),
+                pady=3,
+            )
+            self._passport_labels[key] = label
+
+    def _build_consumables(self) -> None:
+        """Создать блок расходных материалов с полосами уровней."""
+        card = self._card("Расходные материалы")
+        self._consumables_frame = ctk.CTkFrame(card, fg_color="transparent")
+        self._consumables_frame.grid(
+            row=1,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            padx=14,
+            pady=(0, 12),
+        )
+        self._consumables_frame.grid_columnconfigure(1, weight=1)
+
+    def _build_wear(self) -> None:
+        """Создать блок аналитики износа и нагрузки аппарата."""
+        card = self._card("Износ и нагрузка")
+        self._wear_labels: dict[str, ctk.CTkLabel] = {}
+        fields = (
+            ("daily", "Средний пробег в день"),
+            ("monthly", "Прогноз в месяц"),
+            ("load", "Нагрузка к нормативу"),
+            ("tier", "Класс техники"),
+            ("fuser_pct", "Остаток ресурса печки"),
+            ("fuser_days", "Дней до ТО печки"),
+            ("fuser_used", "Пробег с последнего ТО"),
+            ("hint", "Рекомендация"),
+        )
+        for index, (key, title) in enumerate(fields):
+            row = 1 + index // 2
+            column = (index % 2) * 2
+            ctk.CTkLabel(
+                card,
+                text=f"{title}:",
+                anchor="w",
+                width=180,
+                font=("Segoe UI", 11),
+                text_color=theme.TEXT_MUTED,
+            ).grid(row=row, column=column, sticky="w", padx=(14, 6), pady=3)
+            label = ctk.CTkLabel(
+                card,
+                text=NO_VALUE,
+                anchor="w",
+                font=("Segoe UI", 11, "bold"),
+                text_color=theme.TEXT_PRIMARY,
+                wraplength=240,
+            )
+            label.grid(
+                row=row,
+                column=column + 1,
+                sticky="w",
+                padx=(0, 14),
+                pady=3,
+            )
+            self._wear_labels[key] = label
+
+        bars = ctk.CTkFrame(card, fg_color="transparent")
+        bars.grid(
+            row=6,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            padx=14,
+            pady=(6, 12),
+        )
+        bars.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(
+            bars,
+            text="Ресурс печки:",
+            anchor="w",
+            width=180,
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+        ).grid(row=0, column=0, sticky="w")
+        self._fuser_bar = ctk.CTkProgressBar(
+            bars,
+            height=10,
+            fg_color=theme.SURFACE_ALT,
+            progress_color=theme.ACCENT,
+        )
+        self._fuser_bar.grid(row=0, column=1, sticky="ew")
+        self._fuser_bar.set(0)
+
+        ctk.CTkLabel(
+            bars,
+            text="Нагрузка к нормативу:",
+            anchor="w",
+            width=180,
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+        ).grid(row=1, column=0, sticky="w", pady=(6, 0))
+        self._load_bar = ctk.CTkProgressBar(
+            bars,
+            height=10,
+            fg_color=theme.SURFACE_ALT,
+            progress_color=theme.ACCENT,
+        )
+        self._load_bar.grid(row=1, column=1, sticky="ew", pady=(6, 0))
+        self._load_bar.set(0)
+
+    def _build_errors(self) -> None:
+        """Создать таблицу расшифрованного журнала аппаратных ошибок."""
+        card = self._card("Последние аппаратные ошибки")
+        columns = (
+            ("code", "Код", 90),
+            ("description", "Расшифровка", 420),
+            ("pages", "Страниц", 110),
+            ("date", "Дата", 150),
+        )
+        self._errors_tree = ttk.Treeview(
+            card,
+            columns=tuple(key for key, _title, _width in columns),
+            show="headings",
+            height=6,
+            selectmode="browse",
+        )
+        for key, title, width in columns:
+            self._errors_tree.heading(key, text=title, anchor="w")
+            self._errors_tree.column(
+                key,
+                width=width,
+                minwidth=60,
+                anchor="w",
+                stretch=key == "description",
+            )
+        colors = theme.row_colors()
+        self._errors_tree.tag_configure("even", background=colors["alternate"])
+        self._errors_tree.tag_configure(
+            "critical",
+            foreground=theme.status_colors("OFFLINE")["text"],
+        )
+        self._errors_tree.grid(
+            row=1, column=0, sticky="nsew", padx=(14, 0), pady=(0, 12)
+        )
+        scrollbar = ctk.CTkScrollbar(card, command=self._errors_tree.yview)
+        scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 14), pady=(0, 12))
+        self._errors_tree.configure(yscrollcommand=scrollbar.set)
+
+    def _build_notes(self) -> None:
+        """Создать блок заметки инженера и кнопки обслуживания."""
+        card = self._card("Заметка инженера")
+        self._notes_box = ctk.CTkTextbox(
+            card,
+            height=90,
+            fg_color=theme.BACKGROUND,
+            border_color=theme.BORDER,
+            border_width=1,
+            wrap="word",
+        )
+        self._notes_box.grid(
+            row=1,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            padx=14,
+            pady=(0, 6),
+        )
+
+        row = ctk.CTkFrame(card, fg_color="transparent")
+        row.grid(
+            row=2,
+            column=0,
+            columnspan=2,
+            sticky="ew",
+            padx=14,
+            pady=(0, 12),
+        )
+        state = "normal" if self._device_key is not None else "disabled"
+        self._save_notes_button = ctk.CTkButton(
+            row,
+            text="Сохранить заметку",
+            width=180,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color=theme.ON_ACCENT,
+            state=state,
+            command=self._save_notes,
+        )
+        self._save_notes_button.pack(side="left")
+        self._maintenance_button = ctk.CTkButton(
+            row,
+            text="Выполнено ТО / Замена печки",
+            width=250,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            state=state,
+            command=self._record_maintenance,
+        )
+        self._maintenance_button.pack(side="left", padx=(8, 0))
+
+    def _build_actions(self, footer: ctk.CTkFrame) -> None:
+        """Создать кнопки действий: EWS, печать сервисного листа и HTML."""
+        ctk.CTkButton(
+            footer,
+            text="Сохранить паспорт (HTML)",
+            width=200,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._save_passport,
+        ).pack(side="right", padx=(0, 8))
+        self._print_button = ctk.CTkButton(
+            footer,
+            text="Печать сервисного листа (RAW 9100)",
+            width=250,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._print_service_sheet,
+        )
+        self._print_button.pack(side="right", padx=(0, 8))
+        if self._submit_coroutine is None:
+            self._print_button.configure(state="disabled")
+        ctk.CTkButton(
+            footer,
+            text="Открыть EWS в браузере",
+            width=190,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._open_ews,
+        ).pack(side="right", padx=(0, 8))
+
+    def _fill(self) -> None:
+        """Заполнить все секции карточки текущими данными устройства."""
+        self._fill_header()
+        self._fill_passport()
+        self._fill_consumables()
+        self._fill_wear()
+        self._fill_errors()
+        self._notes_box.delete("1.0", "end")
+        self._notes_box.insert("1.0", str(self._device.get("notes") or ""))
+
+    def _model_text(self) -> str:
+        """Вернуть модель аппарата из снимка либо из строки базы."""
+        model = str(
+            self._snapshot.get("model") or self._device.get("model") or ""
+        ).strip()
+        return model or NO_VALUE
+
+    def _device_info(self) -> dict[str, Any]:
+        """Вернуть блок идентификации аппарата из снимка состояния."""
+        info = self._snapshot.get("device_info")
+        return info if isinstance(info, dict) else {}
+
+    def _serial(self) -> str:
+        """Вернуть серийный номер аппарата или прочерк."""
+        return _text(
+            self._device_info().get("serial_number")
+            or self._device.get("serial_number")
+        )
+
+    def _mac(self) -> str:
+        """Вернуть MAC-адрес аппарата или прочерк."""
+        return _text(
+            self._device_info().get("mac_address")
+            or self._device.get("mac_address")
+        )
+
+    def _firmware(self) -> str:
+        """Вернуть версию прошивки аппарата или прочерк."""
+        return _text(
+            self._device_info().get("firmware")
+            or self._device.get("firmware")
+        )
+
+    def _fill_header(self) -> None:
+        """Обновить заголовок карточки: модель, адрес и бейдж статуса."""
+        self._title_label.configure(text=self._model_text())
+
+        status = str(self._device.get("last_status") or "").strip().upper()
+        if status not in theme.STATUS_COLORS:
+            status = "ONLINE" if self._snapshot else "ARCHIVE"
+        palette = theme.status_colors(status)
+        self._status_badge.configure(
+            text=f"{theme.STATUS_DOT} {palette['label']}",
+            text_color=palette["text"],
+            fg_color=palette["bg"],
+        )
+
+        parts = [self._ip or NO_VALUE]
+        if self._office is not None:
+            parts.append(self._office.code)
+            if self._office.city:
+                parts.append(self._office.city)
+        serial = self._serial()
+        if serial != NO_VALUE:
+            parts.append(f"S/N {serial}")
+        self._subtitle_label.configure(text=" · ".join(parts))
+
+    def _fill_passport(self) -> None:
+        """Заполнить паспорт устройства и контактные данные филиала."""
+        office = self._office
+        office_text = NO_VALUE
+        if office is not None:
+            office_text = (
+                f"{office.code} — {office.city}" if office.city else office.code
+            )
+        values = {
+            "model": self._model_text(),
+            "serial": self._serial(),
+            "mac": self._mac(),
+            "ip": self._ip or NO_VALUE,
+            "office": office_text,
+            "address": _text(office.address if office else None),
+            "phone": _text(office.phone if office else None),
+            "firmware": self._firmware(),
+        }
+        for key, label in self._passport_labels.items():
+            label.configure(text=values.get(key, NO_VALUE))
+
+    def _fill_consumables(self) -> None:
+        """Перерисовать полосы уровней расходных материалов из снимка."""
+        for child in self._consumables_frame.winfo_children():
+            child.destroy()
+
+        toner = self._snapshot.get("toner")
+        items = toner if isinstance(toner, dict) else {}
+        if not items:
+            ctk.CTkLabel(
+                self._consumables_frame,
+                text="Нет данных о расходных материалах.",
+                anchor="w",
+                font=("Segoe UI", 11),
+                text_color=theme.TEXT_MUTED,
+            ).grid(row=0, column=0, columnspan=3, sticky="w")
+            return
+
+        for row, (consumable_id, info) in enumerate(items.items()):
+            key = str(consumable_id).strip().lower()
+            title = _CONSUMABLE_LABELS.get(key, f"Материал {consumable_id}")
+            level = info.get("level") if isinstance(info, dict) else info
+            percent: int | None = None
+            if isinstance(level, (int, float)) and not isinstance(level, bool):
+                percent = min(max(int(level), 0), 100)
+
+            ctk.CTkLabel(
+                self._consumables_frame,
+                text=title,
+                anchor="w",
+                width=180,
+                font=("Segoe UI", 11),
+                text_color=theme.TEXT_MUTED,
+            ).grid(row=row, column=0, sticky="w", pady=2)
+
+            low = percent is not None and percent < theme.LOW_TONER_THRESHOLD
+            bar = ctk.CTkProgressBar(
+                self._consumables_frame,
+                height=8,
+                fg_color=theme.SURFACE_ALT,
+                progress_color=theme.DANGER if low else theme.SUCCESS,
+            )
+            bar.grid(row=row, column=1, sticky="ew", padx=(0, 10), pady=2)
+            bar.set(0 if percent is None else percent / 100)
+
+            ctk.CTkLabel(
+                self._consumables_frame,
+                text=f"{percent}%" if percent is not None else _toner_state(info),
+                anchor="e",
+                width=100,
+                font=("Segoe UI", 11, "bold"),
+                text_color=theme.TEXT_PRIMARY,
+            ).grid(row=row, column=2, sticky="e", pady=2)
+
+    def _fill_wear(self) -> None:
+        """Обновить износ аппарата, ресурс печки и полосу нагрузки."""
+        device_row: dict[str, Any] = (
+            dict(self._device)
+            if self._device
+            else {
+                "model": self._snapshot.get("model"),
+                "last_page_count": _snapshot_pages(self._snapshot),
+                "fuser_reset_pages": 0,
+                "fuser_limit": 0,
+            }
+        )
+        period_pages = self._stats.get("page_delta")
+        period_days = self._stats.get("period_days")
+        hardware_errors = self._stats.get("hardware_errors_count")
+        metrics = compute_device_health_metrics(
+            device_row,
+            period_pages if isinstance(period_pages, (int, float)) else None,
+            period_days if isinstance(period_days, int) else _ANALYTICS_DAYS,
+            hardware_errors if isinstance(hardware_errors, int) else None,
+        )
+
+        tier_labels = {
+            "entry": "Начальный",
+            "mid": "Средний",
+            "enterprise": "Высокий",
+        }
+        values = {
+            "daily": f"{_format_decimal(metrics.get('daily_pages'))} стр.",
+            "monthly": f"{_format_count(metrics.get('monthly_est'))} стр.",
+            "load": f"×{_format_decimal(metrics.get('load_ratio'), 2)}",
+            "tier": tier_labels.get(
+                str(metrics.get("tier") or ""), _text(metrics.get("tier"))
+            ),
+            "fuser_pct": f"{_format_decimal(metrics.get('fuser_remaining_pct'))} %",
+            "fuser_days": _format_count(metrics.get("fuser_days_left")),
+            "fuser_used": f"{_format_count(metrics.get('fuser_used'))} стр.",
+            "hint": _text(metrics.get("rotation_hint")),
+        }
+        for key, label in self._wear_labels.items():
+            label.configure(text=values.get(key, NO_VALUE))
+
+        fuser_pct = float(metrics.get("fuser_remaining_pct") or 0.0)
+        self._fuser_bar.set(min(max(fuser_pct / 100.0, 0.0), 1.0))
+        self._fuser_bar.configure(
+            progress_color=(
+                theme.DANGER
+                if fuser_pct < theme.LOW_TONER_THRESHOLD
+                else theme.SUCCESS
+            )
+        )
+
+        ratio = float(metrics.get("load_ratio") or 0.0)
+        self._load_bar.set(min(max(ratio, 0.0), 1.0))
+        self._load_bar.configure(
+            progress_color=theme.WARNING if ratio > 1.5 else theme.ACCENT
+        )
+
+    def _fill_errors(self) -> None:
+        """Заполнить таблицу последних аппаратных ошибок с расшифровкой."""
+        children = self._errors_tree.get_children()
+        if children:
+            self._errors_tree.delete(*children)
+
+        for index, event in enumerate(self._events[:_MAX_ERRORS]):
+            if not isinstance(event, dict):
+                continue
+            code = str(event.get("code") or "").strip()
+            if not code:
+                continue
+            tags: list[str] = []
+            if index % 2 == 1:
+                tags.append("even")
+            if code.upper().startswith(_CRITICAL_PREFIXES):
+                tags.append("critical")
+            self._errors_tree.insert(
+                "",
+                "end",
+                values=(
+                    code,
+                    resolve_error_code(code),
+                    _format_count(event.get("page_count")),
+                    _format_timestamp(event.get("timestamp")),
+                ),
+                tags=tuple(tags),
+            )
+
+    def _save_notes(self) -> None:
+        """Сохранить заметку инженера в базу и уведомить представление."""
+        if self._device_key is None:
+            self._set_status("Заметка доступна только для устройств из базы", True)
+            return
+        notes = self._notes_box.get("1.0", "end").strip()
+        try:
+            update_device_notes(self._device_key, notes)
+        except (OSError, sqlite3.Error) as exc:
+            self._set_status(f"Заметка не сохранена: {exc}", error=True)
+            return
+
+        self._device["notes"] = notes
+        self._set_status("Заметка сохранена")
+        if self._on_changed is not None:
+            self._on_changed()
+
+    def _reload_device(self) -> None:
+        """Перечитать строку устройства из базы после изменения состояния."""
+        if self._device_key is None:
+            return
+        try:
+            devices = list_devices(include_archived=True)
+        except (OSError, sqlite3.Error) as exc:
+            self._set_status(f"База принтеров: {exc}", error=True)
+            return
+        stored = next(
+            (
+                item
+                for item in devices
+                if str(item.get("device_key")) == self._device_key
+            ),
+            None,
+        )
+        if stored is not None:
+            self._device = stored
+
+    def _record_maintenance(self) -> None:
+        """Отметить выполненное ТО печки и обновить износ и заметку."""
+        if self._device_key is None:
+            self._set_status("Отметка ТО доступна только для устройств из базы", True)
+            return
+        try:
+            updated = record_fuser_maintenance(self._device_key)
+        except (OSError, sqlite3.Error) as exc:
+            self._set_status(f"ТО не отмечено: {exc}", error=True)
+            return
+        if not updated:
+            self._set_status("Устройство не найдено в базе", error=True)
+            return
+
+        self._reload_device()
+        self._fill_wear()
+        self._notes_box.delete("1.0", "end")
+        self._notes_box.insert("1.0", str(self._device.get("notes") or ""))
+        self._set_status("Отмечено выполненное ТО / замена печки")
+        if self._on_changed is not None:
+            self._on_changed()
+
+    def _open_ews(self) -> None:
+        """Открыть веб-интерфейс (EWS) аппарата в браузере."""
+        if not self._ip:
+            self._set_status("У устройства нет IP-адреса", error=True)
+            return
+        webbrowser.open(f"http://{self._ip}")
+        self._set_status(f"Открыт EWS: http://{self._ip}")
+
+    def _print_service_sheet(self) -> None:
+        """Отправить сервисный лист на принтер по RAW TCP 9100."""
+        if self._submit_coroutine is None or not self._ip:
+            self._set_status("Печать недоступна: нет адреса или цикла событий", True)
+            return
+        report = build_printer_report(
+            self._ip, self._snapshot, self._events, ascii_only=True
+        )
+        self._print_button.configure(state="disabled")
+        self._set_status(f"Отправка сервисного листа на {self._ip}...")
+        self._print_future = self._submit_coroutine(
+            send_raw_print(self._ip, report)
+        )
+        self.after(_POLL_DELAY_MS, self._poll_print)
+
+    def _poll_print(self) -> None:
+        """Дождаться результата прямой печати и вернуть кнопку в работу."""
+        if not self.winfo_exists():
+            return
+        future = self._print_future
+        if future is None:
+            return
+        if not future.done():
+            self.after(_POLL_DELAY_MS, self._poll_print)
+            return
+
+        self._print_future = None
+        ok, message = future.result()
+        self._print_button.configure(state="normal")
+        self._set_status(message, error=not ok)
+
+    def _save_passport(self) -> None:
+        """Сохранить автономный HTML-паспорт аппарата и показать баннер."""
+        directory = Path(load_user_settings().reports_dir)
+        model = _sanitize(
+            self._snapshot.get("model") or self._device.get("model")
+        )
+        name = (
+            f"passport_{model}_{_sanitize(self._serial())}_"
+            f"{_sanitize(self._ip)}_{datetime.now():%Y-%m-%d_%H-%M}.html"
+        )
+        path = directory / name
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+            path.write_text(self._build_passport_html(), encoding="utf-8")
+        except OSError as exc:
+            self._set_status(f"Паспорт не сохранён: {exc}", error=True)
+            return
+
+        self._set_status(f"Паспорт сохранён: {path}")
+        self._show_export_banner(path)
+
+    def _html_rows(self) -> str:
+        """Собрать строки HTML-таблицы паспорта по подписям карточки."""
+        rows: list[str] = []
+        for key, title in _PASSPORT_HTML_FIELDS:
+            value = self._passport_labels[key].cget("text")
+            rows.append(
+                f"<tr><th>{html.escape(title)}</th>"
+                f"<td>{html.escape(str(value))}</td></tr>"
+            )
+        return "".join(rows)
+
+    def _html_wear_rows(self) -> str:
+        """Собрать строки HTML-таблицы износа и нагрузки."""
+        rows: list[str] = []
+        for key, title in _WEAR_HTML_FIELDS:
+            value = self._wear_labels[key].cget("text")
+            rows.append(
+                f"<tr><th>{html.escape(title)}</th>"
+                f"<td>{html.escape(str(value))}</td></tr>"
+            )
+        return "".join(rows)
+
+    def _html_error_rows(self) -> str:
+        """Собрать строки HTML-таблицы журнала аппаратных ошибок."""
+        rows: list[str] = []
+        for item in self._errors_tree.get_children():
+            values = self._errors_tree.item(item, "values")
+            cells = "".join(
+                f"<td>{html.escape(str(value))}</td>" for value in values
+            )
+            rows.append(f"<tr>{cells}</tr>")
+        if not rows:
+            return '<tr><td colspan="4">Журнал пуст или недоступен.</td></tr>'
+        return "".join(rows)
+
+    def _build_passport_html(self) -> str:
+        """Собрать автономный HTML-паспорт аппарата со встроенными стилями."""
+        generated = datetime.now().strftime("%d.%m.%Y %H:%M")
+        title = html.escape(f"Паспорт принтера {self._model_text()}")
+        return f"""<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<title>{title}</title>
+<style>
+body {{ font-family: "Segoe UI", Arial, sans-serif; margin: 24px; color: #1E293B; }}
+h1 {{ font-size: 20px; margin: 0 0 4px 0; }}
+.sub {{ color: #64748B; font-size: 12px; margin-bottom: 18px; }}
+h2 {{ font-size: 14px; margin: 22px 0 8px 0; color: #1D4ED8; }}
+table {{ border-collapse: collapse; width: 100%; font-size: 13px; }}
+th, td {{ border: 1px solid #CBD5E1; padding: 6px 8px; text-align: left; }}
+th {{ background: #F1F5F9; width: 260px; color: #334155; }}
+.footer {{ margin-top: 22px; color: #94A3B8; font-size: 11px; }}
+</style>
+</head>
+<body>
+<h1>{title}</h1>
+<div class="sub">Сформирован: {generated}</div>
+<h2>Паспорт устройства</h2>
+<table>{self._html_rows()}</table>
+<h2>Износ и нагрузка</h2>
+<table>{self._html_wear_rows()}</table>
+<h2>Последние аппаратные ошибки</h2>
+<table>
+<tr><th>Код</th><th>Расшифровка</th><th>Страниц</th><th>Дата</th></tr>
+{self._html_error_rows()}
+</table>
+<div class="footer">Отчёт сформирован приложением PrintDoctor.</div>
+</body>
+</html>
+"""
+
+    def _show_export_banner(self, path: Path) -> None:
+        """Показать баннер с путём к файлу и кнопками «Открыть файл/папку»."""
+        if self._export_banner is not None and self._export_banner.winfo_exists():
+            self._export_banner.destroy()
+
+        banner = ctk.CTkFrame(self, fg_color=theme.SURFACE, corner_radius=10)
+        banner.pack(fill="x", padx=16, pady=(0, 8), before=self._footer)
+        ctk.CTkLabel(
+            banner,
+            text=f"Файл сохранён: {path}",
+            anchor="w",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+        ).pack(side="left", padx=12, pady=8)
+        ctk.CTkButton(
+            banner,
+            text="Открыть папку",
+            width=150,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=lambda: self._open_folder(path),
+        ).pack(side="right", padx=(0, 12), pady=8)
+        ctk.CTkButton(
+            banner,
+            text="Открыть файл",
+            width=150,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color=theme.ON_ACCENT,
+            command=lambda: self._open_file(path),
+        ).pack(side="right", padx=(0, 8), pady=8)
+        self._export_banner = banner
+
+    def _open_file(self, path: Path) -> None:
+        """Открыть сохранённый файл приложением, ассоциированным в Windows."""
+        starter = getattr(os, "startfile", None)
+        if starter is None:
+            self._set_status("Открытие файлов доступно только в Windows", True)
+            return
+        try:
+            starter(str(path))
+        except OSError as exc:
+            self._set_status(f"Не удалось открыть файл: {exc}", error=True)
+
+    def _open_folder(self, path: Path) -> None:
+        """Открыть проводник Windows с выделением сохранённого файла."""
+        if os.name == "nt":
+            try:
+                subprocess.Popen(["explorer", "/select,", str(path)])
+                return
+            except OSError as exc:
+                self._set_status(f"Не удалось открыть папку: {exc}", error=True)
+                return
+        self._open_file(path.parent)
+
+    def _set_status(self, text: str, error: bool = False) -> None:
+        """Показать сообщение о сохранении, ТО или печати в нижней строке."""
+        color = (
+            theme.status_colors("OFFLINE")["text"]
+            if error
+            else theme.TEXT_MUTED
+        )
+        self._status_label.configure(text=text, text_color=color)
+
+    def _snapshot_ip(self) -> str:
+        """Определить IP-адрес снимка стенда (из `target` или поля `ip`)."""
+        for key in ("ip", "last_ip", "address"):
+            value = str(self._snapshot.get(key) or "").strip()
+            if value:
+                return value
+        target = self._snapshot.get("target")
+        if isinstance(target, dict):
+            return str(target.get("ip") or "").strip()
+        return ""
+
+    def _find_office(self) -> OfficeLocation | None:
+        """Найти офис устройства по коду из базы или по подсети IP."""
+        settings = load_user_settings()
+        try:
+            offices = load_offices_table(Path(settings.offices_file))
+        except (OSError, ValueError):
+            return None
+
+        code = str(self._device.get("last_office_code") or "").strip().upper()
+        if code:
+            for office in offices:
+                if office.code == code:
+                    return office
+        if not self._ip:
+            return None
+
+        parts = self._ip.split(".")
+        if len(parts) != 4:
+            return None
+        prefix = ".".join(parts[:3])
+        for office in offices:
+            if office.subnet.startswith(f"{prefix}.") or office.subnet == prefix:
+                return office
+        return None

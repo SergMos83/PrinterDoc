@@ -2,8 +2,10 @@
 """Пользовательские настройки PrintDoctor в файле `data/user_settings.json`.
 
 Модуль хранит пути к базе принтеров, каталогу отчётов и реестру офисов,
-а также параметры тихого сбора парка: начальный последний октет подсети,
-количество опрашиваемых адресов и диапазон паузы между офисами.
+режим оформления интерфейса (`Light`/`Dark`), а также параметры тихого
+сбора парка: начальный последний октет подсети, количество опрашиваемых
+адресов, диапазон паузы между офисами и таймаут быстрой проверки
+локального стенда.
 
 Файл настроек расположен рядом с каталогом приложения (`APP_DIR`), поэтому
 настройки работают и в исходном дереве проекта, и в автономной сборке
@@ -32,6 +34,8 @@ _DEFAULT_START_OCTET: int = 50
 _DEFAULT_SCAN_COUNT: int = 4
 _DEFAULT_GENTLE_DELAY_MIN: float = 2.0
 _DEFAULT_GENTLE_DELAY_MAX: float = 3.5
+_DEFAULT_THEME: str = "Dark"
+_DEFAULT_SCAN_TIMEOUT: float = 0.8
 
 # Допустимые границы последнего октета адреса в подсети /24.
 _MIN_OCTET: int = 1
@@ -44,10 +48,26 @@ _MAX_SCAN_COUNT: int = _MAX_OCTET
 # Минимально допустимая пауза между офисами, секунды.
 _MIN_DELAY_SECONDS: float = 0.0
 
+# Границы таймаута быстрой проверки одного адреса, секунды.
+_MIN_SCAN_TIMEOUT: float = 0.2
+_MAX_SCAN_TIMEOUT: float = 10.0
+
+# Режимы оформления интерфейса и их русские подписи.
+THEME_LIGHT: str = "Light"
+THEME_DARK: str = "Dark"
+THEME_LABELS: dict[str, str] = {THEME_LIGHT: "Светлая", THEME_DARK: "Тёмная"}
+_THEME_ALIASES: dict[str, str] = {
+    "light": THEME_LIGHT,
+    "светлая": THEME_LIGHT,
+    "dark": THEME_DARK,
+    "тёмная": THEME_DARK,
+    "темная": THEME_DARK,
+}
+
 
 @dataclass(slots=True)
 class UserSettings:
-    """Пользовательские настройки PrintDoctor (пути и параметры опроса)."""
+    """Пользовательские настройки PrintDoctor (пути, тема и параметры опроса)."""
 
     db_path: str = _DEFAULT_DB_PATH
     reports_dir: str = _DEFAULT_REPORTS_DIR
@@ -56,6 +76,8 @@ class UserSettings:
     scan_count: int = _DEFAULT_SCAN_COUNT
     gentle_delay_min: float = _DEFAULT_GENTLE_DELAY_MIN
     gentle_delay_max: float = _DEFAULT_GENTLE_DELAY_MAX
+    scan_timeout: float = _DEFAULT_SCAN_TIMEOUT
+    theme: str = _DEFAULT_THEME
 
 
 def _text(value: Any, fallback: str) -> str:
@@ -94,13 +116,43 @@ def _number(value: Any, fallback: float, minimum: float) -> float:
     return max(number, minimum)
 
 
+def _bounded_number(
+    value: Any, fallback: float, minimum: float, maximum: float
+) -> float:
+    """Разобрать дробное число и уложить его в границы `minimum..maximum`."""
+    if isinstance(value, bool):
+        return fallback
+    try:
+        number = (
+            float(str(value).strip().replace(",", "."))
+            if isinstance(value, str)
+            else float(value)
+        )
+    except (TypeError, ValueError):
+        return fallback
+    return min(max(number, minimum), maximum)
+
+
+def _theme(value: Any, fallback: str) -> str:
+    """Нормализовать режим оформления интерфейса (`Light` или `Dark`).
+
+    Принимаются английские значения `light`/`dark` и русские подписи
+    «Светлая»/«Тёмная»; любое другое значение заменяется `fallback`.
+    """
+    if value is None:
+        return fallback
+    return _THEME_ALIASES.get(str(value).strip().casefold(), fallback)
+
+
 def _normalize(settings: UserSettings) -> UserSettings:
     """Привести настройки к безопасным значениям и упорядочить паузы.
 
     Пустые пути заменяются значениями по умолчанию, последний октет
     ограничивается диапазоном `1–254`, количество адресов — размером
-    подсети. Если максимум паузы меньше минимума, он поднимается до
-    минимума, чтобы параметры сбора оставались корректными.
+    подсети, таймаут проверки адреса — диапазоном `0,2–10` секунд, а
+    режим оформления приводится к `Light` или `Dark`. Если максимум паузы
+    меньше минимума, он поднимается до минимума, чтобы параметры сбора
+    оставались корректными.
     """
     defaults = UserSettings()
     minimum = _number(
@@ -133,6 +185,13 @@ def _normalize(settings: UserSettings) -> UserSettings:
         ),
         gentle_delay_min=minimum,
         gentle_delay_max=maximum,
+        scan_timeout=_bounded_number(
+            settings.scan_timeout,
+            defaults.scan_timeout,
+            _MIN_SCAN_TIMEOUT,
+            _MAX_SCAN_TIMEOUT,
+        ),
+        theme=_theme(settings.theme, defaults.theme),
     )
 
 
@@ -190,6 +249,13 @@ def load_user_settings() -> UserSettings:
                 defaults.gentle_delay_max,
                 _MIN_DELAY_SECONDS,
             ),
+            scan_timeout=_bounded_number(
+                data.get("scan_timeout"),
+                defaults.scan_timeout,
+                _MIN_SCAN_TIMEOUT,
+                _MAX_SCAN_TIMEOUT,
+            ),
+            theme=_theme(data.get("theme"), defaults.theme),
         )
     )
 
