@@ -131,6 +131,28 @@ class FleetPanel(ctk.CTkFrame):
         self._selected_ip = None
         self._render_table()
 
+    def remove_result(self, ip: str) -> bool:
+        """Удалить результат опроса по IP-адресу из таблицы парка.
+
+        Используется синхронизацией с окном «База принтеров»: удалённое из
+        базы тестовое или не-принтерное устройство исчезает и из текущей
+        таблицы главного окна. Если строка была выбрана, выбор сбрасывается
+        и подписчик получает `None`. Возвращает `True`, если результат был
+        удалён.
+        """
+        address = str(ip or "").strip()
+        if not address or address not in self._results:
+            return False
+
+        del self._results[address]
+        was_selected = self._selected_ip == address
+        if was_selected:
+            self._selected_ip = None
+        self._render_table()
+        if was_selected:
+            self._notify_select(None)
+        return True
+
     def results(self) -> dict[str, PrinterScanResult]:
         """Вернуть отображаемые результаты опроса по IP-адресам."""
         return dict(self._results)

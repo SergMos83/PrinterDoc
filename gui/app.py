@@ -7,7 +7,8 @@
 также окна «База принтеров» (`DeviceDatabaseDialog`), «История и Дельта»
 (`HistoryAnalyticsDialog`) и «Настройки» (`SettingsDialog`). Кнопка
 «Мониторинг» запускает тихий сбор парка через `connectors.collector` с
-выгрузкой сводки в Excel.
+выгрузкой сводки в Excel и модальным окном результата
+`ExportSuccessDialog` («Открыть файл» / «Открыть папку» / «Закрыть»).
 
 Пути к базе, каталогу отчётов и реестру офисов, а также диапазон адресов
 и пауза между офисами берутся из пользовательских настроек
@@ -48,6 +49,7 @@ from gui import theme
 from gui.views import (
     ControlBar,
     DeviceDatabaseDialog,
+    ExportSuccessDialog,
     FleetPanel,
     HistoryAnalyticsDialog,
     InspectorPanel,
@@ -218,7 +220,7 @@ class PrintDoctorApp(ctk.CTk):
             text_color=theme.TEXT_PRIMARY, command=self._open_settings_dialog,
         ).grid(row=0, column=6, sticky="w", padx=4)
         ctk.CTkLabel(
-            header, text="Stage 2.4", font=("Segoe UI", 9),
+            header, text="Stage 2.5", font=("Segoe UI", 9),
             text_color=theme.TEXT_MUTED,
         ).grid(row=0, column=8, sticky="e", padx=(0, 16))
 
@@ -682,6 +684,8 @@ class PrintDoctorApp(ctk.CTk):
         if path is not None:
             text += f" · сводка: {path}"
         self._controls.set_progress_text(text)
+        if path is not None:
+            ExportSuccessDialog(self, path)
 
     def _refresh_history_dialog(self) -> None:
         """Обновить открытое окно «История и Дельта» после сбора."""
@@ -795,7 +799,10 @@ class PrintDoctorApp(ctk.CTk):
         кнопке «Открыть в диагностике»: последний IP-адрес подставляется в
         поле ручного ввода, инспектор получает снимок состояния и журнал
         ошибок (`get_device_latest_report_data`), а строка состояния
-        сообщает модель и адрес загруженного аппарата.
+        сообщает модель и адрес загруженного аппарата. Двойной щелчок
+        открывает только диагностику (браузер запускается лишь кнопкой
+        «Веб-морда (EWS)»), а главное окно через `after(150, ...)`
+        поднимается поверх остальных окон Windows.
         """
         try:
             stored = get_device_latest_report_data(device_key)
@@ -830,6 +837,24 @@ class PrintDoctorApp(ctk.CTk):
         self._controls.set_progress_text(
             f"Загружен снимок из базы: {model} ({ip})"
         )
+        # Окно базы сворачивается при переходе, поэтому главное окно
+        # поднимается поверх остальных приложений Windows.
+        self.after(150, self._focus_main_window)
+
+    def _focus_main_window(self) -> None:
+        """Поднять главное окно PrintDoctor поверх остальных окон Windows."""
+        self.lift()
+        self.focus_force()
+
+    def _on_device_deleted_from_db(self, ip: str) -> None:
+        """Убрать строку удалённого из базы устройства из таблицы парка.
+
+        Вызывается окном «База принтеров» после удаления тестового или
+        не-принтерного аппарата: строка исчезает и из главного окна, а
+        кнопка «Сохранить все» пересчитывает доступные ONLINE-принтеры.
+        """
+        if self._fleet.remove_result(ip):
+            self._refresh_save_all()
 
     def _open_history_dialog(self) -> None:
         """Открыть окно «История и Дельта» или обновить уже открытое."""
@@ -848,7 +873,9 @@ class PrintDoctorApp(ctk.CTk):
             dialog.focus_force()
             return
         self._devices_dialog = DeviceDatabaseDialog(
-            self, on_open_device=self._on_open_device_from_db
+            self,
+            on_open_device=self._on_open_device_from_db,
+            on_delete_device=self._on_device_deleted_from_db,
         )
 
     def _open_offices_dialog(self) -> None:

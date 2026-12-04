@@ -34,3 +34,62 @@ REPORTS_DIR: Path = APP_DIR / "reports"
 # Файл лежит в каталоге приложения, поэтому настройки сохраняются и в
 # исходном дереве проекта, и в сборке PyInstaller `--onedir`.
 USER_SETTINGS_FILE: Path = APP_DIR / "data" / "user_settings.json"
+
+# Ключевые слова заголовков веб-интерфейсов, которые НЕ являются принтерами:
+# IP-камеры, видеорегистраторы, сетевое оборудование и гипервизоры. Такой
+# `<title>` никогда не принимается за модель принтера, поэтому тестовые
+# устройства (например, «NETSurveillance WEB» на порту 80) не попадают в базу.
+NON_PRINTER_KEYWORDS: tuple[str, ...] = (
+    "netsurveillance",
+    "camera",
+    "ipcam",
+    "dvr",
+    "nvr",
+    "hikvision",
+    "dahua",
+    "router",
+    "mikrotik",
+    "switch",
+    "ubiquiti",
+    "unifi",
+    "keenetic",
+    "tp-link",
+    "proxmox",
+    "esxi",
+    "idrac",
+)
+
+# Ключевые слова заголовков принтеров и МФУ: список расширяется по мере
+# добавления новых вендоров, поэтому фильтр не блокирует будущие модели.
+PRINTER_KEYWORDS: tuple[str, ...] = (
+    "hp",
+    "hewlett",
+    "laserjet",
+    "deskjet",
+    "officejet",
+    "pagewide",
+    "designjet",
+    "mfp",
+    "printer",
+    "scanner",
+    "copier",
+    "принтер",
+    "мфу",
+    "kyocera",
+    "ecosys",
+    "taskalfa",
+    "pantum",
+    "canon",
+    "i-sensys",
+    "brother",
+    "xerox",
+    "ricoh",
+    "samsung",
+    "lexmark",
+    "konica",
+    "epson",
+)
+
+# Порог пропущенных сканирований, после которого устройство автоархивируется
+# и скрывается из окна «База принтеров» (пока не включён флажок «Показать архив»).
+ARCHIVE_MISSED_THRESHOLD: int = 10

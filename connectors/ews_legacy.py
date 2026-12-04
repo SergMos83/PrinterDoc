@@ -17,7 +17,11 @@ from typing import Any
 
 import aiohttp
 
-from config.settings import EWS_TIMEOUT
+from config.settings import (
+    EWS_TIMEOUT,
+    NON_PRINTER_KEYWORDS,
+    PRINTER_KEYWORDS,
+)
 
 # Содержимое тега <title> страницы (без учёта регистра).
 _TITLE_RE: re.Pattern[str] = re.compile(
@@ -314,13 +318,13 @@ def _value_after_label(
     return inline if inline is not None else separate
 
 
-def _title_model(page: str | None) -> str | None:
+def page_title(page: str | None) -> str | None:
     """
-    Извлечь название модели из тега `<title>` страницы.
+    Вернуть очищенный заголовок тега `<title>` страницы.
 
-    Теги внутри заголовка удаляются, сущности раскрываются, пробелы и
-    табуляции схлопываются, завершающий IP-адрес отбрасывается. Служебные
-    заголовки вроде «HP Embedded Web Server» и пустые значения дают `None`.
+    Теги внутри заголовка удаляются, HTML-сущности раскрываются, пробелы и
+    табуляции схлопываются, завершающий IP-адрес отбрасывается. Пустая
+    страница или отсутствие тега дают `None`.
     """
     if not page:
         return None
@@ -333,7 +337,55 @@ def _title_model(page: str | None) -> str | None:
     title = html.unescape(title).replace("\xa0", " ")
     title = re.sub(r"\s+", " ", title).strip()
     title = _TRAILING_IP_RE.sub("", title).strip()
-    if not title or title.lower() in _NON_MODEL_TITLES:
+    return title or None
+
+
+def title_is_printer(title: str | None) -> bool:
+    """
+    Проверить, что заголовок страницы относится к принтеру.
+
+    Заголовок принимается за название модели, только если он не содержит ни
+    одного ключевого слова `NON_PRINTER_KEYWORDS` (IP-камеры, видеорегистраторы,
+    сетевое оборудование) и содержит хотя бы одно слово из `PRINTER_KEYWORDS`
+    (оба списка — из `config.settings`, регистр не важен). Списки
+    централизованы, поэтому новые вендоры принтеров подключаются без правки
+    парсера.
+    """
+    text = str(title or "").strip().casefold()
+    if not text:
+        return False
+    if any(keyword in text for keyword in NON_PRINTER_KEYWORDS):
+        return False
+    return any(keyword in text for keyword in PRINTER_KEYWORDS)
+
+
+def is_non_printer_page(page: str | None) -> bool:
+    """
+    Проверить, что страница отдала заголовок известного не-принтера.
+
+    Используется фильтром сканирования: если на порту 80 ответила IP-камера
+    или сетевое устройство, а телеметрии принтера нет, адрес считается
+    оффлайн и не попадает в базу принтеров.
+    """
+    title = page_title(page)
+    if title is None:
+        return False
+    lowered = title.casefold()
+    return any(keyword in lowered for keyword in NON_PRINTER_KEYWORDS)
+
+
+def _title_model(page: str | None) -> str | None:
+    """
+    Извлечь название модели принтера из тега `<title>` страницы.
+
+    Служебные заголовки («HP Embedded Web Server») и заголовки, не
+    прошедшие проверку `title_is_printer`, отбрасываются, поэтому камера,
+    роутер или видеорегистратор никогда не сохраняются как модель принтера.
+    """
+    title = page_title(page)
+    if title is None or title.lower() in _NON_MODEL_TITLES:
+        return None
+    if not title_is_printer(title):
         return None
     return title
 
@@ -622,6 +674,8 @@ async def get_legacy_hp_data(
       - hostname: str
       - mac_address: str (AA:BB:CC:DD:EE:FF)
       - jams: dict[str, int] (зоны замятий и ключ `total`)
+      - non_printer: bool (`True`, если заголовок главной страницы принадлежит
+        IP-камере, видеорегистратору или сетевому оборудованию)
     """
     (
         root_page,
@@ -718,6 +772,11 @@ async def get_legacy_hp_data(
     jams = _jams_from(config_lines)
     if jams:
         data["jams"] = jams
+
+    # Заголовок страницы принадлежит камере, регистратору или сетевому
+    # оборудованию — сигнал вызывающему коду не сохранять адрес как принтер.
+    if is_non_printer_page(root_page) or is_non_printer_page(index_page):
+        data["non_printer"] = True
 
     return data
 

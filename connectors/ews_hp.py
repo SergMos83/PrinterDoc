@@ -11,7 +11,11 @@ import aiohttp
 from aiohpprinter import HpPrinter, HpPrinterError
 
 from config.settings import EWS_TIMEOUT
-from connectors.ews_legacy import get_legacy_event_log, get_legacy_hp_data
+from connectors.ews_legacy import (
+    get_legacy_event_log,
+    get_legacy_hp_data,
+    title_is_printer,
+)
 
 # Содержимое тега <title> главной страницы EWS (без учёта регистра).
 _HTML_TITLE_RE: re.Pattern[str] = re.compile(
@@ -236,7 +240,10 @@ async def _fetch_html_title_model(
 
     Запрос выполняется с таймаутом сессии. Возвращает очищенное название
     модели либо `None`, если страница недоступна, ответила не-200 статусом
-    или заголовок не распознан.
+    или заголовок не распознан. Заголовок принимается только при прохождении
+    проверки `connectors.ews_legacy.title_is_printer`: страницы IP-камер,
+    видеорегистраторов и сетевого оборудования («NETSurveillance WEB»,
+    «MikroTik RouterOS») моделью принтера не считаются.
     """
     url = f"http://{ip}/"
 
@@ -255,7 +262,9 @@ async def _fetch_html_title_model(
     title = html.unescape(match.group(1))
     title = re.sub(r"\s+", " ", title).strip()
     title = _TRAILING_IP_RE.sub("", title).strip()
-    return title or None
+    if not title or not title_is_printer(title):
+        return None
+    return title
 
 
 async def get_hp_snapshot(
@@ -292,7 +301,11 @@ async def get_hp_snapshot(
     не поддерживают XML-эндпоинты LEDM).
 
     Если принтер недоступен (сетевая ошибка, таймаут, ошибка HTTP),
-    возвращает {"error": "offline"}.
+    возвращает {"error": "offline"}. Тот же результат возвращается, когда на
+    порту 80 ответила страница известного не-принтера (IP-камера,
+    видеорегистратор, роутер — заголовок из `NON_PRINTER_KEYWORDS`), а
+    телеметрии принтера нет: такие адреса игнорируются при сканировании,
+    при этом другие вендоры принтеров не блокируются (`PRINTER_KEYWORDS`).
 
     Параметр `raise_network_errors` управляет обработкой сетевых сбоев:
     при `True` исходное исключение (`aiohttp.ClientConnectorError`,
@@ -544,10 +557,12 @@ async def get_hp_snapshot(
 
         # --- Старый EWS без LEDM/XML (M1214nfh, M1132, P1102, M1536) ---
         # Если критичных данных нет, добираем их из HTML-страниц EWS.
+        non_printer_page: bool = False
         if not model.strip() or (
             page_count == 0 and not toner and not serial_number
         ):
             legacy = await get_legacy_hp_data(session, ip)
+            non_printer_page = bool(legacy.get("non_printer"))
 
             legacy_model = str(legacy.get("model") or "").strip()
             if not model.strip() and legacy_model:
@@ -597,6 +612,18 @@ async def get_hp_snapshot(
             # Старые МФУ определяются по названию модели из HTML.
             if "MFP" in model.upper():
                 is_mfp = True
+
+        # IP-камера, видеорегистратор или сетевое оборудование ответили на
+        # порту 80 HTML-страницей, но телеметрии принтера нет — адрес
+        # считается оффлайн и не сохраняется в базе как принтер.
+        if (
+            non_printer_page
+            and not model.strip()
+            and page_count == 0
+            and not toner
+            and not serial_number
+        ):
+            return {"error": "offline"}
 
         return {
             "model": model,

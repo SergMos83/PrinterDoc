@@ -23,6 +23,12 @@ MAC-адрес → IP (`sn:` / `mac:` / `ip:`). Если аппарат рань
 получил неполную телеметрию, чтобы их можно было отфильтровать в окне
 «База принтеров» и в сводке Excel.
 
+Колонка `devices.notes` хранит комментарий инженера к аппарату (правится
+кнопкой «Комментарий» окна базы, `update_device_notes`), а
+`devices.is_archived` — автоматический архив: аппарат, пропустивший
+`ARCHIVE_MISSED_THRESHOLD` (10) сканирований подряд, скрывается из
+`list_devices`, но возвращается в список сразу после успешного опроса.
+
 Все операции потокобезопасны: записи сериализуются модульной блокировкой,
 каждый вызов открывает короткоживущее соединение. `print()` и `input()`
 не используются — модуль ничего не выводит, результаты возвращаются
@@ -44,7 +50,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from config.settings import DB_FILE_PATH
+from config.settings import ARCHIVE_MISSED_THRESHOLD, DB_FILE_PATH
 from config.user_settings import load_user_settings
 
 if TYPE_CHECKING:
@@ -109,6 +115,8 @@ _SCHEMA_SQL: tuple[str, ...] = (
         last_toner_black INTEGER,
         last_jams_total INTEGER,
         is_supported INTEGER NOT NULL DEFAULT 1,
+        notes TEXT NOT NULL DEFAULT '',
+        is_archived INTEGER NOT NULL DEFAULT 0,
         first_seen_at TEXT NOT NULL,
         last_seen_at TEXT NOT NULL
     )
@@ -181,6 +189,7 @@ ON CONFLICT(device_key) DO UPDATE SET
         excluded.last_jams_total, devices.last_jams_total
     ),
     is_supported = excluded.is_supported,
+    is_archived = 0,
     last_seen_at = excluded.last_seen_at
 """
 
@@ -395,7 +404,10 @@ def _migrate_devices_columns(connection: sqlite3.Connection) -> None:
     со значением по умолчанию, поэтому накопленная история устройств и
     снимков сохраняется. `last_new_events` помечает количество новых
     ошибок последнего опроса, `is_supported` — полную поддержку модели
-    парсером EWS (по умолчанию `1`, чтобы старые записи не отбрасывались).
+    парсером EWS (по умолчанию `1`, чтобы старые записи не отбрасывались),
+    `notes` — комментарий инженера к аппарату (пустая строка по умолчанию),
+    `is_archived` — автоматический архив после
+    `ARCHIVE_MISSED_THRESHOLD` пропущенных сканирований (по умолчанию `0`).
     """
     columns = _table_columns(connection, "devices")
     if not columns:
@@ -409,6 +421,15 @@ def _migrate_devices_columns(connection: sqlite3.Connection) -> None:
         connection.execute(
             "ALTER TABLE devices ADD COLUMN "
             "is_supported INTEGER NOT NULL DEFAULT 1"
+        )
+    if "notes" not in columns:
+        connection.execute(
+            "ALTER TABLE devices ADD COLUMN notes TEXT NOT NULL DEFAULT ''"
+        )
+    if "is_archived" not in columns:
+        connection.execute(
+            "ALTER TABLE devices ADD COLUMN "
+            "is_archived INTEGER NOT NULL DEFAULT 0"
         )
 
 
@@ -758,6 +779,8 @@ def _migrate_device_key(
         "last_page_count = COALESCE(last_page_count, ?), "
         "last_toner_black = COALESCE(last_toner_black, ?), "
         "last_jams_total = COALESCE(last_jams_total, ?), "
+        "notes = CASE WHEN TRIM(notes) = '' "
+        "THEN COALESCE(?, '') ELSE notes END, "
         "first_seen_at = MIN(first_seen_at, ?), "
         "last_seen_at = MAX(last_seen_at, ?) "
         "WHERE device_key = ?",
@@ -766,6 +789,7 @@ def _migrate_device_key(
             source["last_page_count"],
             source["last_toner_black"],
             source["last_jams_total"],
+            _text_or_none(source["notes"]),
             source["first_seen_at"],
             source["last_seen_at"],
             target_key,
@@ -924,7 +948,12 @@ def save_scan_results(
     Затем обрабатываются OFFLINE-результаты (кроме `NO_ROUTE`): если IP
     совпадает с последним адресом известного устройства и оно не было
     ONLINE в этом пакете, статус меняется на `OFFLINE`, а `missed_scans`
-    увеличивается на единицу. Снимки для оффлайн-аппаратов не пишутся.
+    увеличивается на единицу. Как только число пропусков достигает
+    `ARCHIVE_MISSED_THRESHOLD` (10), аппарат автоматически архивируется
+    (`is_archived = 1`) и скрывается из окна «База принтеров», пока не
+    включён флажок «Показать архив». Снимки для оффлайн-аппаратов не
+    пишутся. Успешный ONLINE-опрос всегда сбрасывает `missed_scans` и
+    `is_archived`, поэтому вернувшийся в сеть аппарат разархивируется сам.
     """
     summary = DbSaveSummary()
     online_keys: set[str] = set()
@@ -967,9 +996,16 @@ def save_scan_results(
                     continue
                 cursor = connection.execute(
                     "UPDATE devices SET last_status = ?, "
-                    "missed_scans = missed_scans + 1, last_seen_at = ? "
-                    "WHERE device_key = ?",
-                    (STATUS_OFFLINE, now, device_key),
+                    "missed_scans = missed_scans + 1, "
+                    "is_archived = CASE WHEN missed_scans + 1 >= ? "
+                    "THEN 1 ELSE is_archived END, "
+                    "last_seen_at = ? WHERE device_key = ?",
+                    (
+                        STATUS_OFFLINE,
+                        ARCHIVE_MISSED_THRESHOLD,
+                        now,
+                        device_key,
+                    ),
                 )
                 if cursor.rowcount > 0:
                     summary.offline_marked += 1
@@ -1331,22 +1367,33 @@ def get_period_analytics(
     }
 
 
-def list_devices(db_path: Path | None = None) -> list[dict[str, Any]]:
-    """Вернуть текущее состояние всех известных устройств.
+def list_devices(
+    include_archived: bool = False,
+    db_path: Path | None = None,
+) -> list[dict[str, Any]]:
+    """Вернуть текущее состояние известных устройств из базы.
 
     Строки упорядочены по коду офиса и IP-адресу, каждая представлена
     словарём с колонками таблицы `devices` (включая `is_supported` —
-    признак полной поддержки модели парсером). Дополнительно вычисляются
-    ключи `page_delta` (разница пробега двух последних снимков, либо
-    `None`) и `last_new_events` (количество новых ошибок последнего
-    опроса). Путь к базе берётся из аргумента либо из пользовательских
-    настроек. Используется окном «База принтеров»
-    (`gui.views.devices_dialog`).
+    признак полной поддержки модели парсером, `notes` — комментарий
+    инженера и `is_archived` — автоматический архив). Дополнительно
+    вычисляются ключи `page_delta` (разница пробега двух последних
+    снимков, либо `None`) и `last_new_events` (количество новых ошибок
+    последнего опроса).
+
+    Аппараты с `is_archived = 1` (10 и более пропущенных сканирований
+    подряд) по умолчанию скрываются: они возвращаются только при
+    `include_archived=True` — этот режим включает флажок «Показать архив»
+    в окне «База принтеров». Путь к базе берётся из аргумента либо из
+    пользовательских настроек.
     """
+    query = "SELECT * FROM devices"
+    if not include_archived:
+        query += " WHERE is_archived = 0"
+    query += " ORDER BY last_office_code, last_ip"
+
     with _LOCK, _session(resolve_db_path(db_path)) as connection:
-        rows = connection.execute(
-            "SELECT * FROM devices ORDER BY last_office_code, last_ip"
-        ).fetchall()
+        rows = connection.execute(query).fetchall()
         deltas = _page_deltas(connection)
 
     devices: list[dict[str, Any]] = []
@@ -1356,8 +1403,36 @@ def list_devices(db_path: Path | None = None) -> list[dict[str, Any]]:
         device["page_delta"] = deltas.get(device_key)
         device["last_new_events"] = int(device.get("last_new_events") or 0)
         device["is_supported"] = _int_or_none(device.get("is_supported"))
+        device["is_archived"] = _int_or_none(device.get("is_archived")) or 0
+        device["notes"] = str(device.get("notes") or "")
         devices.append(device)
     return devices
+
+
+def update_device_notes(
+    device_key: str,
+    notes: str,
+    db_path: Path | None = None,
+) -> None:
+    """Сохранить комментарий инженера к устройству в таблицу `devices`.
+
+    Комментарий обрезается по краям и записывается в колонку `notes`
+    (пустая строка очищает комментарий). Ключ устройства сравнивается как
+    есть: несуществующий ключ просто ничего не меняет. Путь к базе берётся
+    из аргумента либо из пользовательских настроек; ошибки чтения и записи
+    (`OSError`, `sqlite3.Error`) пробрасываются в окно «База принтеров»,
+    чтобы пользователь увидел причину.
+    """
+    key = _text_or_none(device_key)
+    if key is None:
+        return
+
+    text = str(notes or "").strip()
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        connection.execute(
+            "UPDATE devices SET notes = ? WHERE device_key = ?",
+            (text, key),
+        )
 
 
 def get_device_latest_report_data(

@@ -10,7 +10,8 @@
 сразу сохраняются в SQLite (`storage.db.save_scan_results`), а итоговый
 список можно выгрузить в XLSX-сводку
 `reports/fleet_summary_ГГГГ-ММ-ДД_ЧЧ-ММ.xlsx` с колонкой «Поддержка»,
-помечающей модели, которые требуют доработки парсера.
+помечающей модели, которые требуют доработки парсера, и колонкой
+«Комментарий» с `devices.notes` из окна «База принтеров».
 """
 
 from __future__ import annotations
@@ -35,7 +36,7 @@ from connectors.registry import (
     check_targets_batch,
     expand_office_targets,
 )
-from storage.db import evaluate_model_support, save_scan_results
+from storage.db import evaluate_model_support, list_devices, save_scan_results
 
 # Прочерк для пустых значений в сводке.
 _NO_VALUE: str = "—"
@@ -59,6 +60,7 @@ _EXCEL_COLUMNS: tuple[tuple[str, int], ...] = (
     ("Пробег (стр.)", 14),
     ("Замятия", 11),
     ("Последние ошибки", 48),
+    ("Комментарий", 34),
 )
 
 # Оформление заголовка сводки и цвета статусов.
@@ -169,6 +171,23 @@ def _support_text(snapshot: dict[str, Any]) -> str:
     return _SUPPORT_OK if supported else _SUPPORT_TODO
 
 
+def _notes_by_ip() -> dict[str, str]:
+    """Собрать комментарии устройств из базы по последнему IP-адресу.
+
+    Читается текущее состояние `devices` вместе с архивными аппаратами
+    (`list_devices(include_archived=True)`), поэтому колонка «Комментарий»
+    в сводке совпадает с окном «База принтеров». Аппараты без комментария
+    в словарь не попадают.
+    """
+    notes: dict[str, str] = {}
+    for device in list_devices(include_archived=True):
+        ip = str(device.get("last_ip") or "").strip()
+        text = str(device.get("notes") or "").strip()
+        if ip and text:
+            notes[ip] = text
+    return notes
+
+
 def _style_sheet(sheet: Worksheet) -> None:
     """Оформить заголовок листа: заливку, шрифт, ширины и автофильтр."""
     last_column = len(_EXCEL_COLUMNS)
@@ -197,10 +216,12 @@ def export_fleet_to_excel(
     пользовательских настроек (`load_user_settings().reports_dir`) под
     именем `fleet_summary_ГГГГ-ММ-ДД_ЧЧ-ММ.xlsx`. Колонки сводки: код
     офиса, город, адрес, телефон, IP-адрес, статус, модель, поддержка,
-    серийный номер, уровень чёрного тонера, пробег, замятия и последние
-    ошибки. Колонка «Поддержка» содержит «ОК» для полностью разобранных
-    моделей и «Требует доработки» для остальных, поэтому после сбора
-    парка неподдерживаемые модели фильтруются автофильтром Excel.
+    серийный номер, уровень чёрного тонера, пробег, замятия, последние
+    ошибки и комментарий инженера (`devices.notes`). Колонка «Поддержка»
+    содержит «ОК» для полностью разобранных моделей и «Требует доработки»
+    для остальных, поэтому после сбора парка неподдерживаемые модели
+    фильтруются автофильтром Excel. Комментарии читаются из базы
+    (`_notes_by_ip`) и совпадают с окном «База принтеров».
     Возвращает путь к сохранённому файлу; каталог создаётся автоматически.
     """
     if output_path is None:
@@ -212,6 +233,7 @@ def export_fleet_to_excel(
         path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
+    notes_by_ip = _notes_by_ip()
     workbook = Workbook()
     sheet = workbook.active
     sheet.title = "Сводка парка"
@@ -237,6 +259,7 @@ def export_fleet_to_excel(
             pages if pages is not None else _NO_VALUE,
             jams if jams is not None else _NO_VALUE,
             _last_errors(result),
+            _text(notes_by_ip.get(result.target.ip)),
         )
         for column_index, value in enumerate(values, start=1):
             cell = sheet.cell(
@@ -244,7 +267,7 @@ def export_fleet_to_excel(
             )
             cell.alignment = Alignment(
                 vertical="center",
-                wrap_text=column_index in (3, 13),
+                wrap_text=column_index in (3, 13, 14),
             )
         status_cell = sheet.cell(row=row_index, column=6)
         color = _STATUS_COLORS.get(result.status)

@@ -10,7 +10,9 @@
 Данные берутся из `storage.db.get_period_analytics`: коды расходных
 материалов `10.xxxx` исключены из аппаратных ошибок и показаны отдельным
 счётчиком. Кнопка «Экспорт в Excel» сохраняет текущую выборку и Top-5 в
-`reports/history_delta_ГГГГ-ММ-ДД_ЧЧ-ММ.xlsx`.
+`reports/history_delta_ГГГГ-ММ-ДД_ЧЧ-ММ.xlsx`, после чего открывается
+модальное окно `ExportSuccessDialog` («Открыть файл» / «Открыть папку» /
+«Закрыть»).
 """
 
 import ipaddress
@@ -27,6 +29,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 
 from config.user_settings import load_user_settings
 from gui import theme
+from gui.views.export_dialog import ExportSuccessDialog
 from gui.views.fleet_panel import NO_VALUE
 from gui.views.kpi_cards import format_count
 from storage.db import get_period_analytics
@@ -650,7 +653,12 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
         self._footer_status.configure(text=text, text_color=color)
 
     def _export_excel(self) -> None:
-        """Сохранить текущую выборку и Top-5 в XLSX-файл."""
+        """Сохранить текущую выборку и Top-5 в XLSX-файл.
+
+        После успешного сохранения открывается модальное окно
+        `ExportSuccessDialog` с путём к файлу и кнопками «Открыть файл»,
+        «Открыть папку» и «Закрыть».
+        """
         devices = self._visible_devices()
         if not devices:
             self._set_footer("Нет данных для экспорта", error=True)
@@ -714,6 +722,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             return
 
         self._set_footer(f"Экспортировано: {path}")
+        ExportSuccessDialog(self, path)
 
 
 def _style_top_sheet(sheet: Worksheet) -> None:

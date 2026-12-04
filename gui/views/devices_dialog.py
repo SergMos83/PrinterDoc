@@ -5,16 +5,20 @@
 таблицей `ttk.Treeview` из `storage.db.list_devices()`: статус, количество
 пропущенных сканирований, время последнего успешного опроса, офис, IP,
 модель, поддержка модели парсером, серийный номер, MAC-адрес, пробег,
-Δ пробега, новые ошибки и уровень тонера.
+Δ пробега, новые ошибки, уровень тонера и комментарий инженера.
 
-Список фильтруется живым поиском по офису, IP, модели и S/N, флажком
-«Только неподдерживаемые» (модели, которым требуется доработка парсера) и
-сортируется кликом по любому заголовку (числовые колонки — численно).
-Окно служит точкой быстрого перехода: двойной щелчок по строке или кнопка
-«Открыть в диагностике» передаёт ключ устройства в главное окно, а
-«Веб-морда (EWS)» открывает веб-интерфейс аппарата в браузере. Кнопка
+Список фильтруется живым поиском по офису, IP, модели, S/N и комментарию,
+флажком «Только неподдерживаемые» (модели, которым требуется доработка
+парсера) и флажком «Показать архив» (аппараты, пропустившие 10 и более
+сканирований), а также сортируется кликом по любому заголовку (числовые
+колонки — численно). Окно служит точкой быстрого перехода: двойной щелчок
+по строке или кнопка «Открыть в диагностике» передаёт ключ устройства в
+главное окно, а «Веб-морда (EWS)» открывает веб-интерфейс аппарата в
+браузере. Кнопка «Комментарий» открывает компактное окно правки `notes`,
 «Обновить» перечитывает базу, «Удалить выбранное» после подтверждения
-`messagebox.askyesno` удаляет устройство и всю его историю.
+`messagebox.askyesno` удаляет устройство и всю его историю, а главное окно
+получает адрес удалённого аппарата (`on_delete_device`), чтобы убрать его
+из текущей таблицы парка.
 """
 
 import ipaddress
@@ -30,7 +34,7 @@ from config.user_settings import load_user_settings
 from gui import theme
 from gui.views.fleet_panel import NO_VALUE
 from gui.views.kpi_cards import format_count
-from storage.db import delete_device, list_devices
+from storage.db import delete_device, list_devices, update_device_notes
 
 # Значения колонки «Поддержка»: полная поддержка и требуемая доработка.
 _SUPPORT_OK: str = "ОК"
@@ -51,6 +55,7 @@ _COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("delta", "Δ Пробег", 100),
     ("new_events", "Новые ошибки", 115),
     ("toner", "Тонер (%)", 90),
+    ("notes", "Комментарий", 220),
 )
 
 # Колонки с числовой сортировкой: ключ колонки → поле устройства.
@@ -71,6 +76,7 @@ _TEXT_FIELDS: dict[str, str] = {
     "model": "model",
     "serial": "serial_number",
     "mac": "mac_address",
+    "notes": "notes",
 }
 
 # Поля устройства, по которым работает живой поиск в окне базы.
@@ -79,6 +85,7 @@ _SEARCH_FIELDS: tuple[str, ...] = (
     "last_ip",
     "model",
     "serial_number",
+    "notes",
 )
 
 # Статусы, для которых настроен цвет строки таблицы.
@@ -157,16 +164,23 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
         self,
         master: ctk.CTk,
         on_open_device: Callable[[str], None] | None = None,
+        on_delete_device: Callable[[str], None] | None = None,
     ) -> None:
-        """Создать окно, поиск, таблицу устройств и кнопки управления."""
+        """Создать окно, поиск, таблицу устройств и кнопки управления.
+
+        `on_open_device` вызывается при двойном щелчке и кнопке «Открыть в
+        диагностике»; `on_delete_device` получает IP-адрес удалённого
+        аппарата, чтобы главное окно убрало его строку из таблицы парка.
+        """
         super().__init__(master)
         self.title("База принтеров")
-        self.geometry("1420x620")
-        self.minsize(1100, 440)
+        self.geometry("1580x640")
+        self.minsize(1180, 460)
         self.configure(fg_color=theme.BACKGROUND)
         self.transient(master)
 
         self._on_open_device = on_open_device
+        self._on_delete_device = on_delete_device
         self._devices: list[dict[str, Any]] = []
         self._sort_column: str | None = None
         self._sort_ascending: bool = True
@@ -255,6 +269,17 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
         ).pack(side="right")
         ctk.CTkButton(
             footer,
+            text="Комментарий",
+            width=140,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._edit_notes,
+        ).pack(side="right", padx=(0, 8))
+        ctk.CTkButton(
+            footer,
             text="Веб-морда (EWS)",
             width=160,
             fg_color=theme.SURFACE,
@@ -324,10 +349,36 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
             checkbox_height=18,
         ).pack(side="left", padx=(12, 0))
 
+        self._show_archived = BooleanVar(master=self, value=False)
+        ctk.CTkCheckBox(
+            search,
+            text="Показать архив",
+            variable=self._show_archived,
+            command=self._on_archive_toggle,
+            height=28,
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            border_color=theme.BORDER,
+            checkbox_width=18,
+            checkbox_height=18,
+        ).pack(side="left", padx=(12, 0))
+
+    def _on_archive_toggle(self) -> None:
+        """Перечитать базу с архивными устройствами или без них."""
+        self.refresh()
+
     def refresh(self) -> None:
-        """Перечитать таблицу `devices` и перерисовать список устройств."""
+        """Перечитать таблицу `devices` и перерисовать список устройств.
+
+        Флажок «Показать архив» включает в выборку аппараты с
+        `is_archived = 1` (10 и более пропущенных сканирований подряд).
+        """
         try:
-            devices = list_devices()
+            devices = list_devices(
+                include_archived=self._show_archived.get()
+            )
         except (OSError, sqlite3.Error) as exc:
             self._set_status(f"База принтеров: {exc}", error=True)
             return
@@ -335,7 +386,10 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
         self._devices = devices
         self._render_table()
         db_path = load_user_settings().db_path
-        self._set_status(f"{db_path} · устройств в базе: {len(devices)}")
+        suffix = " (с архивом)" if self._show_archived.get() else ""
+        self._set_status(
+            f"{db_path} · устройств в базе: {len(devices)}{suffix}"
+        )
 
     def _render_table(self) -> None:
         """Перерисовать таблицу с учётом поиска, сортировки и выделения."""
@@ -372,7 +426,10 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
 
     @staticmethod
     def _row_values(device: dict[str, Any]) -> tuple[str, ...]:
-        """Собрать значения тринадцати колонок строки таблицы устройств."""
+        """Собрать значения четырнадцати колонок строки таблицы устройств."""
+        notes = _text(device.get("notes")).replace("\n", " ").replace(
+            "\r", " "
+        )
         return (
             str(device.get("last_status") or NO_VALUE),
             format_count(device.get("missed_scans")),
@@ -387,6 +444,7 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
             _format_delta(device.get("page_delta")),
             _format_new_events(device.get("last_new_events")),
             _format_toner(device.get("last_toner_black")),
+            notes,
         )
 
     def _visible_devices(self) -> list[dict[str, Any]]:
@@ -548,14 +606,25 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
 
         deleted = 0
         errors: list[str] = []
+        deleted_ips: list[str] = []
         for key in keys:
             try:
                 if delete_device(key):
                     deleted += 1
+                    ip = self._device_ip(key)
+                    if ip:
+                        deleted_ips.append(ip)
             except (OSError, sqlite3.Error) as exc:
                 errors.append(f"{key}: {exc}")
 
         self.refresh()
+
+        # Синхронизация с главным окном: удалённые тестовые/не-принтерные
+        # устройства убираются и из текущей таблицы парка.
+        if self._on_delete_device is not None:
+            for ip in deleted_ips:
+                self._on_delete_device(ip)
+
         if errors:
             self._set_footer(
                 f"Удалено: {deleted}; ошибки: {'; '.join(errors)}",
@@ -563,6 +632,58 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
             )
             return
         self._set_footer(f"Удалено устройств: {deleted}")
+
+    def _device_ip(self, device_key: str) -> str:
+        """Вернуть последний известный IP-адрес устройства по его ключу."""
+        device = next(
+            (
+                item
+                for item in self._devices
+                if str(item.get("device_key")) == device_key
+            ),
+            None,
+        )
+        if device is None:
+            return ""
+        return str(device.get("last_ip") or "").strip()
+
+    def _edit_notes(self) -> None:
+        """Открыть компактное окно правки комментария выбранного аппарата."""
+        device = self._selected_device()
+        if device is None:
+            self._set_footer("Выберите устройство в таблице", error=True)
+            return
+
+        device_key = str(device.get("device_key") or "").strip()
+        if not device_key:
+            self._set_footer("У устройства нет ключа в базе", error=True)
+            return
+
+        label = " · ".join(
+            part
+            for part in (
+                str(device.get("model") or "").strip(),
+                str(device.get("last_ip") or "").strip(),
+            )
+            if part
+        ) or device_key
+        _NotesDialog(
+            self,
+            device_key,
+            label,
+            str(device.get("notes") or ""),
+            self._save_notes,
+        )
+
+    def _save_notes(self, device_key: str, notes: str) -> None:
+        """Сохранить комментарий устройства в базе и обновить таблицу."""
+        try:
+            update_device_notes(device_key, notes)
+        except (OSError, sqlite3.Error) as exc:
+            self._set_footer(f"Комментарий не сохранён: {exc}", error=True)
+            return
+        self.refresh()
+        self._set_footer("Комментарий сохранён")
 
     def _set_status(self, text: str, error: bool = False) -> None:
         """Показать путь к базе и количество устройств под заголовком."""
@@ -574,10 +695,101 @@ class DeviceDatabaseDialog(ctk.CTkToplevel):
         self._status.configure(text=text, text_color=color)
 
     def _set_footer(self, text: str, error: bool = False) -> None:
-        """Показать результат удаления под таблицей устройств."""
+        """Показать результат удаления или сохранения комментария."""
         color = (
             theme.STATUS_COLORS["OFFLINE"]["text"]
             if error
             else theme.TEXT_MUTED
         )
         self._footer_status.configure(text=text, text_color=color)
+
+
+class _NotesDialog(ctk.CTkToplevel):
+    """Компактное модальное окно правки комментария к устройству."""
+
+    def __init__(
+        self,
+        master: ctk.CTkToplevel,
+        device_key: str,
+        device_label: str,
+        notes: str,
+        on_saved: Callable[[str, str], None],
+    ) -> None:
+        """Создать окно с многострочным полем комментария и кнопками.
+
+        `device_label` — подпись аппарата (модель и IP) в заголовке окна,
+        `notes` — текущий комментарий из базы. После нажатия «Сохранить»
+        вызывается `on_saved(device_key, notes)`, и окно закрывается.
+        """
+        super().__init__(master)
+        self._device_key = device_key
+        self._on_saved = on_saved
+        self.title("Комментарий к устройству")
+        self.geometry("480x280")
+        self.resizable(False, False)
+        self.configure(fg_color=theme.BACKGROUND)
+        self.transient(master)
+
+        ctk.CTkLabel(
+            self,
+            text=device_label,
+            anchor="w",
+            font=("Segoe UI", 13, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        ).pack(fill="x", padx=16, pady=(14, 2))
+        ctk.CTkLabel(
+            self,
+            text="Комментарий виден в окне базы, поиске и сводке Excel",
+            anchor="w",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+        ).pack(fill="x", padx=16, pady=(0, 6))
+
+        self._textbox = ctk.CTkTextbox(
+            self,
+            height=120,
+            fg_color=theme.SURFACE,
+            border_color=theme.BORDER,
+            border_width=1,
+            wrap="word",
+        )
+        self._textbox.pack(fill="both", expand=True, padx=16, pady=(0, 10))
+        self._textbox.insert("1.0", notes)
+
+        footer = ctk.CTkFrame(self, fg_color="transparent")
+        footer.pack(fill="x", padx=16, pady=(0, 14))
+        ctk.CTkButton(
+            footer,
+            text="Отмена",
+            width=110,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self.destroy,
+        ).pack(side="right")
+        ctk.CTkButton(
+            footer,
+            text="Сохранить",
+            width=130,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            command=self._save,
+        ).pack(side="right", padx=(0, 8))
+
+        self.after(50, self._make_modal)
+
+    def _make_modal(self) -> None:
+        """Захватить фокус окна (модальный режим) и подставить курсор."""
+        self.grab_set()
+        self.lift()
+        self.focus_force()
+        self._textbox.focus_set()
+
+    def _save(self) -> None:
+        """Передать введённый комментарий подписчику и закрыть окно."""
+        text = self._textbox.get("1.0", "end").strip()
+        self._on_saved(self._device_key, text)
+        self.destroy()
+
