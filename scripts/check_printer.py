@@ -5,15 +5,20 @@
 текстовый сервисный отчёт формируется в `reporting.builder`, а по флагам
 командной строки отчёт сохраняется в файл или отправляется на печать
 по протоколу RAW (TCP 9100) через `connectors.raw_print`.
+
+После каждого ручного опроса результаты записываются в локальную базу
+принтеров (`storage.db.save_scan_results`) и в консоль выводится краткая
+сводка: обновлённые устройства, оффлайн-аппараты и новые ошибки.
 """
 
 import argparse
 import asyncio
 import ipaddress
+import sqlite3
 import sys
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from connectors.ews_hp import get_event_log, get_hp_snapshot
 from connectors.raw_print import send_raw_print
@@ -33,6 +38,7 @@ from config.settings import (
     PRINTER_START_OCTET,
 )
 from reporting.builder import build_printer_report, save_report_to_file
+from storage.db import save_scan_results
 
 
 async def inspect_printer(ip: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -86,20 +92,49 @@ def _subnet_of(result: PrinterScanResult) -> str:
     return str(network.network_address)
 
 
+def _save_results_to_db(results: list[PrinterScanResult]) -> None:
+    """
+    Сохранить результаты ручного опроса в локальную базу SQLite.
+
+    Журнал событий передаётся только по ONLINE-принтерам: для остальных
+    статусов история ошибок не пишется. После записи выводится краткая
+    сводка обновлённых устройств, оффлайн-аппаратов и новых ошибок. Ошибка
+    записи в базу не прерывает диагностику — выводится предупреждение.
+    """
+    events_by_ip = {
+        result.target.ip: result.events
+        for result in results
+        if result.status == "ONLINE" and result.events
+    }
+    try:
+        summary = save_scan_results(results, events_by_ip)
+    except (OSError, sqlite3.Error) as exc:
+        print(f"[DB] Ошибка записи в базу: {exc}", file=sys.stderr)
+        return
+
+    print(
+        f"[DB] Обновлено: {summary.devices_updated} | "
+        f"Оффлайн: {summary.offline_marked} | "
+        f"Новых ошибок: {summary.new_events}"
+    )
+
+
 async def _print_online_reports(
     results: list[PrinterScanResult],
 ) -> int:
     """
     Вывести полные сервисные отчёты по всем ONLINE-принтерам.
 
-    Возвращает количество напечатанных отчётов (0, если ONLINE-целей нет).
+    Журнал событий берётся из результата опроса (если он уже запрошен)
+    либо запрашивается дополнительно. Возвращает количество напечатанных
+    отчётов (0, если ONLINE-целей нет).
     """
     printed = 0
     for result in results:
         if result.status != "ONLINE":
             continue
         snapshot = result.data or {}
-        events = await get_event_log(result.target.ip)
+        events = result.events or await get_event_log(result.target.ip)
         print(
             build_printer_report(
                 result.target.ip, snapshot, events, ascii_only=False
@@ -209,11 +244,13 @@ async def _run_registry(
     `PRINTER_START_OCTET` длиной `count` адресов, выполняется единый
     пакетный опрос, а результаты выводятся отдельно по каждому офису.
     Ненайденные коды выводятся предупреждением, опрос найденных
-    продолжается.
+    продолжается. Результаты записываются в базу принтеров, после чего
+    выводится краткая сводка `[DB]`.
     """
     if raw_ips is not None:
         targets = parse_ips_argument(raw_ips)
-        results = await check_targets_batch(targets)
+        results = await check_targets_batch(targets, include_events=True)
+        _save_results_to_db(results)
         await _print_scan_results(results)
         return
 
@@ -250,7 +287,8 @@ async def _run_registry(
             )
         )
 
-    results = await check_targets_batch(targets)
+    results = await check_targets_batch(targets, include_events=True)
+    _save_results_to_db(results)
 
     grouped: dict[str, list[PrinterScanResult]] = {
         office.code: [] for office in found_offices
@@ -341,8 +379,22 @@ def _build_parser() -> argparse.ArgumentParser:
 
 
 async def _run_cli(ip: str, save: bool, do_print: bool) -> None:
-    """Проверить принтер и выполнить запрошенные действия с отчётом."""
+    """Проверить принтер, записать результат в базу и выполнить действия."""
     snapshot, events = await inspect_printer(ip)
+
+    status: Literal["ONLINE", "OFFLINE"] = (
+        "OFFLINE" if snapshot.get("error") == "offline" else "ONLINE"
+    )
+    _save_results_to_db(
+        [
+            PrinterScanResult(
+                target=PrinterTarget(ip=ip),
+                status=status,
+                data=None if status == "OFFLINE" else snapshot,
+                events=events,
+            )
+        ]
+    )
 
     if save:
         report_text = build_printer_report(ip, snapshot, events, ascii_only=False)

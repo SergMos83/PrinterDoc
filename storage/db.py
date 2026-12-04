@@ -1,65 +1,207 @@
 # storage/db.py
-"""Локальное хранилище снимков состояния принтеров в SQLite.
+"""Постоянное хранилище парка принтеров PrintDoctor в SQLite.
 
-Модуль хранит историю опросов в файле `data/printdoctor.db` (каталог
-`data/` создаётся автоматически) и позволяет посчитать дельту — коды
-ошибок, которые появились в журнале событий с момента предыдущего
-сохранения снимка. Используется GUI (`gui/app.py`) и пакетным опросом
-`connectors.registry.check_targets_batch`; `print()` не применяется.
+Модуль реализует слой хранения этапа 2.3: текущее состояние известных
+аппаратов (`devices`), историю успешных опросов (`snapshots`),
+дедуплицированный журнал ошибок (`device_events`) и учёт пропущенных
+сканирований для аппаратов, которые перестали отвечать.
+
+Устройство идентифицируется в порядке приоритета: серийный номер →
+MAC-адрес → IP (`sn:` / `mac:` / `ip:`). Если аппарат раньше был известен
+только по MAC или IP, при появлении серийного номера история переносится
+на постоянный ключ, поэтому смена адреса не разрывает статистику.
+
+Путь к базе по умолчанию берётся из пользовательских настроек
+(`config.user_settings.load_user_settings`), поэтому окно «Настройки»
+переключает файл базы для всех вызовов хранилища. Для файлов на сетевых
+ресурсах (UNC-путь или подключённый сетевой диск) журнал SQLite
+переключается с `WAL` на `DELETE`, а таймаут блокировки повышается до
+15 секунд — база остаётся работоспособной в общей папке SMB.
+
+Признак `devices.is_supported` вычисляется функцией
+`evaluate_model_support`: он помечает модели, для которых парсер EWS
+получил неполную телеметрию, чтобы их можно было отфильтровать в окне
+«База принтеров» и в сводке Excel.
+
+Все операции потокобезопасны: записи сериализуются модульной блокировкой,
+каждый вызов открывает короткоживущее соединение. `print()` и `input()`
+не используются — модуль ничего не выводит, результаты возвращаются
+вызывающему коду.
 """
 
+from __future__ import annotations
+
+import ctypes
 import json
+import os
+import re
 import sqlite3
-from datetime import datetime
+import threading
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-# Путь к базе данных по умолчанию (относительно корня проекта).
-DEFAULT_DB_PATH: Path = Path("data/printdoctor.db")
+from config.settings import DB_FILE_PATH
+from config.user_settings import load_user_settings
 
-# Схема таблицы истории снимков состояния.
-_SCHEMA_SQL: str = """
-CREATE TABLE IF NOT EXISTS snapshots (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    timestamp TEXT NOT NULL,
-    serial_number TEXT,
-    ip TEXT NOT NULL,
-    office_code TEXT,
-    model TEXT,
-    page_count INTEGER,
-    toner_black INTEGER,
-    events_json TEXT
+if TYPE_CHECKING:
+    from connectors.registry import PrinterScanResult
+
+# Путь к базе данных по умолчанию (алиас Этапа 1.x для внешних вызовов).
+DEFAULT_DB_PATH: Path = DB_FILE_PATH
+
+# Статусы устройства в таблице `devices`.
+STATUS_ONLINE: str = "ONLINE"
+STATUS_OFFLINE: str = "OFFLINE"
+
+# Название модели, которую парсер EWS не смог распознать.
+UNKNOWN_MODEL: str = "Неизвестная модель"
+
+# Известные частично поддержанные модели: EWS не отдаёт им счётчик страниц.
+_PARTIAL_MODELS: tuple[str, ...] = ("137fnw", "135w", "135a", "107a")
+
+# Префиксы ключей устройства в порядке приоритета идентификации.
+_SN_PREFIX: str = "sn:"
+_MAC_PREFIX: str = "mac:"
+_IP_PREFIX: str = "ip:"
+
+# Нулевые плейсхолдеры MAC, которые не идентифицируют устройство.
+_ZERO_MACS: frozenset[str] = frozenset(
+    {"00:00:00:00:00:00", "00-00-00-00-00-00", "000000000000"}
 )
-"""
 
-# Список колонок выборки в порядке разбора строки.
-_SELECT_SQL: str = (
-    "SELECT id, timestamp, serial_number, ip, office_code, model, "
-    "page_count, toner_black, events_json FROM snapshots"
-)
+# Таймаут ожидания освобождения файла базы другим соединением, секунды.
+_BUSY_TIMEOUT_SECONDS: float = 5.0
+
+# Таймаут ожидания для базы на сетевом ресурсе (SMB/UNC), секунды.
+_NETWORK_BUSY_TIMEOUT_SECONDS: float = 15.0
+
+# Признак сетевого диска Windows (`DRIVE_REMOTE`).
+_DRIVE_TYPE_REMOTE: int = 4
 
 # Идентификаторы чёрного картриджа в снимке состояния (ключи тонера).
 _BLACK_CONSUMABLE_KEYS: tuple[str, ...] = ("black", "k", "blk")
 
+# Префикс информационных кодов расходных материалов (не аппаратные ошибки).
+_CONSUMABLE_CODE_PREFIX: str = "10."
 
-def _connect(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
+# SQL создания таблиц и индексов (выполняется при каждом открытии базы).
+_SCHEMA_SQL: tuple[str, ...] = (
     """
-    Открыть соединение с базой и создать схему при первом обращении.
-
-    Каталог базы (`data/`) создаётся автоматически, поэтому вызов
-    `init_db` перед сохранением не обязателен.
+    CREATE TABLE IF NOT EXISTS devices (
+        device_key TEXT PRIMARY KEY,
+        serial_number TEXT,
+        mac_address TEXT,
+        model TEXT,
+        product_number TEXT,
+        firmware TEXT,
+        hostname TEXT,
+        last_office_code TEXT,
+        last_ip TEXT,
+        last_status TEXT NOT NULL,
+        last_online_at TEXT NOT NULL,
+        missed_scans INTEGER NOT NULL DEFAULT 0,
+        last_new_events INTEGER NOT NULL DEFAULT 0,
+        last_page_count INTEGER,
+        last_toner_black INTEGER,
+        last_jams_total INTEGER,
+        is_supported INTEGER NOT NULL DEFAULT 1,
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL
+    )
+    """,
     """
-    path = Path(db_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    connection = sqlite3.connect(path)
-    connection.execute(_SCHEMA_SQL)
-    connection.commit()
-    return connection
+    CREATE TABLE IF NOT EXISTS snapshots (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_key TEXT NOT NULL,
+        office_code TEXT,
+        ip TEXT NOT NULL,
+        scanned_at TEXT NOT NULL,
+        page_count INTEGER,
+        duplex_sheets INTEGER,
+        copy_pages INTEGER,
+        scan_total INTEGER,
+        toner_black INTEGER,
+        jams_total INTEGER,
+        raw_json TEXT
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS device_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        device_key TEXT NOT NULL,
+        event_code TEXT NOT NULL,
+        event_page_count INTEGER NOT NULL DEFAULT 0,
+        office_code TEXT,
+        ip TEXT,
+        first_seen_at TEXT NOT NULL,
+        last_seen_at TEXT NOT NULL,
+        UNIQUE(device_key, event_code, event_page_count)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS idx_snapshots_device "
+    "ON snapshots(device_key, scanned_at)",
+    "CREATE INDEX IF NOT EXISTS idx_devices_ip ON devices(last_ip)",
+    "CREATE INDEX IF NOT EXISTS idx_events_device "
+    "ON device_events(device_key)",
+)
+
+# Обновление строки устройства при ONLINE-опросе.
+_DEVICE_UPSERT_SQL: str = """
+INSERT INTO devices (
+    device_key, serial_number, mac_address, model, product_number, firmware,
+    hostname, last_office_code, last_ip, last_status, last_online_at,
+    missed_scans, last_page_count, last_toner_black, last_jams_total,
+    is_supported, first_seen_at, last_seen_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(device_key) DO UPDATE SET
+    serial_number = COALESCE(excluded.serial_number, devices.serial_number),
+    mac_address = COALESCE(excluded.mac_address, devices.mac_address),
+    model = COALESCE(excluded.model, devices.model),
+    product_number = COALESCE(excluded.product_number, devices.product_number),
+    firmware = COALESCE(excluded.firmware, devices.firmware),
+    hostname = COALESCE(excluded.hostname, devices.hostname),
+    last_office_code = COALESCE(
+        excluded.last_office_code, devices.last_office_code
+    ),
+    last_ip = excluded.last_ip,
+    last_status = excluded.last_status,
+    last_online_at = excluded.last_online_at,
+    missed_scans = 0,
+    last_page_count = COALESCE(
+        excluded.last_page_count, devices.last_page_count
+    ),
+    last_toner_black = COALESCE(
+        excluded.last_toner_black, devices.last_toner_black
+    ),
+    last_jams_total = COALESCE(
+        excluded.last_jams_total, devices.last_jams_total
+    ),
+    is_supported = excluded.is_supported,
+    last_seen_at = excluded.last_seen_at
+"""
+
+# Блокировка: SQLite не разделяет соединения между потоками, поэтому
+# чтение и запись сериализуются внутри модуля.
+_LOCK: threading.RLock = threading.RLock()
 
 
-def init_db(db_path: Path = DEFAULT_DB_PATH) -> None:
-    """Создать файл базы данных и таблицу `snapshots`, если их ещё нет."""
-    _connect(db_path).close()
+@dataclass(slots=True)
+class DbSaveSummary:
+    """Сводка сохранения результатов опроса в базу данных."""
+
+    devices_updated: int = 0
+    offline_marked: int = 0
+    new_events: int = 0
+    relocated_devices: list[str] = field(default_factory=list)
+
+
+def _now_iso() -> str:
+    """Вернуть текущее локальное время в ISO-8601 с точностью до секунд."""
+    return datetime.now().isoformat(timespec="seconds")
 
 
 def _text_or_none(value: Any) -> str | None:
@@ -78,11 +220,10 @@ def _int_or_none(value: Any) -> int | None:
 
 
 def _toner_black(snapshot: dict[str, Any]) -> int | None:
-    """
-    Достать уровень чёрного картриджа (в процентах) из снимка состояния.
+    """Достать уровень чёрного картриджа (в процентах) из снимка состояния.
 
-    Поддерживаются ключи `black`, `k`, `blk` и любые коды расходных
-    материалов, начинающиеся с `k` (например, `K` у цветных моделей).
+    Поддерживаются ключи `black`, `k`, `blk`; значение берётся из поля
+    `level` словаря расходного материала либо из самого значения.
     """
     toner = snapshot.get("toner") or {}
     if not isinstance(toner, dict):
@@ -101,135 +242,1335 @@ def _toner_black(snapshot: dict[str, Any]) -> int | None:
     return None
 
 
-def save_snapshot(
-    ip: str,
-    office_code: str,
-    snapshot: dict[str, Any],
-    events: list[dict[str, Any]],
-    db_path: Path = DEFAULT_DB_PATH,
-) -> None:
-    """
-    Сохранить снимок состояния принтера и журнал событий в историю.
+def _normalize_mac(mac_address: Any) -> str | None:
+    """Нормализовать MAC-адрес и отбросить нулевые плейсхолдеры.
 
-    В таблицу `snapshots` пишутся модель, серийный номер, счётчик страниц,
-    уровень чёрного тонера, код офиса и журнал событий в формате JSON.
-    Время фиксируется локальное в ISO-8601 (`ГГГГ-ММ-ДДTЧЧ:ММ:СС`).
+    Значение приводится к верхнему регистру, разделители сохраняются как
+    есть. Адреса из одних нулей (`00:00:00:00:00:00` и его варианты) не
+    идентифицируют устройство и возвращают `None`.
     """
-    device_info = snapshot.get("device_info") or {}
-    serial_number = (
-        _text_or_none(device_info.get("serial_number"))
-        if isinstance(device_info, dict)
-        else None
+    text = _text_or_none(mac_address)
+    if text is None:
+        return None
+    upper = text.upper()
+    digits = upper.replace(":", "").replace("-", "")
+    if upper in _ZERO_MACS or not digits.strip("0"):
+        return None
+    return upper
+
+
+def resolve_device_key(
+    serial_number: Any,
+    mac_address: Any,
+    ip: Any,
+) -> str | None:
+    """Определить ключ устройства по приоритету S/N → MAC → IP.
+
+    Серийный номер нормализуется в верхний регистр и даёт постоянный ключ
+    `sn:...`. При его отсутствии используется MAC-адрес (`mac:...`), а для
+    аппаратов без этих данных — IP-адрес (`ip:...`). Если ни одно поле не
+    заполнено, возвращается `None`.
+    """
+    serial = _text_or_none(serial_number)
+    if serial is not None:
+        return f"{_SN_PREFIX}{serial.upper()}"
+    mac = _normalize_mac(mac_address)
+    if mac is not None:
+        return f"{_MAC_PREFIX}{mac}"
+    address = _text_or_none(ip)
+    if address is not None:
+        return f"{_IP_PREFIX}{address}"
+    return None
+
+
+def resolve_db_path(db_path: Path | str | None = None) -> Path:
+    """Вернуть активный путь к базе принтеров.
+
+    Если явный путь не передан, используется `db_path` из
+    пользовательских настроек (`data/user_settings.json`), поэтому смена
+    расположения базы в окне «Настройки» сразу действует во всех вызовах
+    хранилища. Явный аргумент всегда имеет приоритет.
+    """
+    if db_path is None:
+        return Path(load_user_settings().db_path)
+    return Path(db_path)
+
+
+def _drive_is_remote(drive: str) -> bool:
+    """Проверить, что диск подключён как сетевой ресурс Windows.
+
+    Используется `GetDriveTypeW`: значение `DRIVE_REMOTE` (4) означает
+    подключённый сетевой диск (`Z:` → `\\\\server\\share`). На платформах
+    без Win32 API и при любой ошибке вызова возвращается `False`.
+    """
+    if not hasattr(ctypes, "windll"):
+        return False
+    try:
+        root = drive if drive.endswith("\\") else f"{drive}\\"
+        return int(ctypes.windll.kernel32.GetDriveTypeW(root)) == (
+            _DRIVE_TYPE_REMOTE
+        )
+    except (AttributeError, OSError, ValueError):
+        return False
+
+
+def _is_network_path(db_path: Path) -> bool:
+    """Определить, лежит ли файл базы на сетевом ресурсе (SMB/UNC).
+
+    Сетевым считается путь, начинающийся с `\\\\` или `//`, путь, который
+    после разрешения (`resolve`) превращается в UNC-адрес, а также файл
+    на подключённом сетевом диске Windows (`DRIVE_REMOTE`).
+    """
+    text = str(db_path)
+    if text.startswith(("\\\\", "//")):
+        return True
+    try:
+        resolved = str(Path(db_path).resolve())
+    except (OSError, RuntimeError):
+        resolved = text
+    if resolved.startswith(("\\\\", "//")):
+        return True
+    drive, _rest = os.path.splitdrive(resolved or text)
+    if not drive:
+        return False
+    return _drive_is_remote(drive)
+
+
+def _connect(db_path: Path) -> sqlite3.Connection:
+    """Открыть соединение с базой, создав каталог `data/` при необходимости.
+
+    Для локального файла база работает в режиме WAL (рядом появляются
+    файлы `*.db-wal` и `*.db-shm`), ожидание снятия блокировки ограничено
+    `_BUSY_TIMEOUT_SECONDS`. Для сетевой папки (SMB/UNC) WAL не
+    используется: журнал переключается в `DELETE`, а таймаут ожидания
+    блокировки поднимается до `_NETWORK_BUSY_TIMEOUT_SECONDS`, чтобы
+    несколько рабочих мест могли безопасно писать в общий файл базы.
+    """
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    network = _is_network_path(path)
+    timeout = (
+        _NETWORK_BUSY_TIMEOUT_SECONDS if network else _BUSY_TIMEOUT_SECONDS
     )
-    model = _text_or_none(snapshot.get("model"))
-    page_count = _int_or_none(snapshot.get("page_count"))
-    toner_black = _toner_black(snapshot)
-    events_json = json.dumps(events, ensure_ascii=False)
-    timestamp = datetime.now().isoformat(timespec="seconds")
+    connection = sqlite3.connect(path, timeout=timeout)
+    connection.row_factory = sqlite3.Row
+    connection.execute(f"PRAGMA busy_timeout = {int(timeout * 1000)}")
+    connection.execute(
+        "PRAGMA journal_mode = " + ("DELETE" if network else "WAL")
+    )
+    return connection
 
-    with _connect(db_path) as connection:
+
+@contextmanager
+def _session(db_path: Path) -> Iterator[sqlite3.Connection]:
+    """Открыть соединение с актуальной схемой и управлять транзакцией.
+
+    Схема создаётся (и при необходимости мигрируется со старой версии)
+    перед выполнением операции. Изменения фиксируются при успешном
+    завершении блока, при любой ошибке выполняется откат.
+    """
+    connection = _connect(db_path)
+    try:
+        _ensure_schema(connection)
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
+    """Вернуть имена колонок таблицы (пустое множество, если её нет)."""
+    rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
+    return {str(row["name"]) for row in rows}
+
+
+def _migrate_devices_columns(connection: sqlite3.Connection) -> None:
+    """Дополнить таблицу `devices` колонками новых этапов без потери данных.
+
+    Проверка безопасна для существующих файлов `printdoctor.db`: если
+    колонки ещё нет, она добавляется через `ALTER TABLE ... ADD COLUMN`
+    со значением по умолчанию, поэтому накопленная история устройств и
+    снимков сохраняется. `last_new_events` помечает количество новых
+    ошибок последнего опроса, `is_supported` — полную поддержку модели
+    парсером EWS (по умолчанию `1`, чтобы старые записи не отбрасывались).
+    """
+    columns = _table_columns(connection, "devices")
+    if not columns:
+        return
+    if "last_new_events" not in columns:
         connection.execute(
-            "INSERT INTO snapshots ("
-            "timestamp, serial_number, ip, office_code, model, page_count, "
-            "toner_black, events_json"
-            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (
-                timestamp,
-                serial_number,
-                str(ip).strip(),
-                _text_or_none(office_code),
-                model,
-                page_count,
-                toner_black,
-                events_json,
-            ),
+            "ALTER TABLE devices ADD COLUMN "
+            "last_new_events INTEGER NOT NULL DEFAULT 0"
+        )
+    if "is_supported" not in columns:
+        connection.execute(
+            "ALTER TABLE devices ADD COLUMN "
+            "is_supported INTEGER NOT NULL DEFAULT 1"
         )
 
 
-def _events_from_json(raw: str | None) -> list[dict[str, Any]]:
+def _rename_legacy_snapshots(connection: sqlite3.Connection) -> None:
+    """Переименовать таблицу снимков старой схемы перед миграцией.
+
+    На Этапе 1.x таблица `snapshots` хранила `timestamp`/`events_json` и не
+    содержала ключа устройства. Если обнаружена такая схема, таблица
+    переименовывается в `snapshots_legacy`, а её данные затем переносятся
+    в новые таблицы `devices`, `snapshots` и `device_events`.
+    """
+    columns = _table_columns(connection, "snapshots")
+    if not columns or "device_key" in columns:
+        return
+    if _table_columns(connection, "snapshots_legacy"):
+        connection.execute("DROP TABLE snapshots_legacy")
+    connection.execute("ALTER TABLE snapshots RENAME TO snapshots_legacy")
+
+
+def _ensure_schema(connection: sqlite3.Connection) -> None:
+    """Создать таблицы и индексы, при необходимости перенести старую схему."""
+    _rename_legacy_snapshots(connection)
+    for statement in _SCHEMA_SQL:
+        connection.execute(statement)
+    _migrate_devices_columns(connection)
+    _import_legacy_snapshots(connection)
+
+
+def _events_from_json(raw: Any) -> list[dict[str, Any]]:
     """Разобрать JSON-строку журнала событий в список словарей."""
     if not raw:
         return []
     try:
-        parsed = json.loads(raw)
-    except json.JSONDecodeError:
+        parsed = json.loads(str(raw))
+    except (TypeError, json.JSONDecodeError):
         return []
     if not isinstance(parsed, list):
         return []
     return [item for item in parsed if isinstance(item, dict)]
 
 
-def _row_to_snapshot(row: tuple[Any, ...]) -> dict[str, Any]:
-    """Преобразовать строку таблицы `snapshots` в словарь снимка."""
+def _upsert_event(
+    connection: sqlite3.Connection,
+    device_key: str,
+    code: str,
+    page_count: int,
+    office_code: str | None,
+    ip: str | None,
+    seen_at: str,
+) -> bool:
+    """Добавить событие в журнал ошибок или обновить отметку времени.
+
+    Уникальность определяется парой «код + счётчик страниц»: повторное
+    появление того же события не создаёт новую запись, а лишь обновляет
+    `last_seen_at`, офис и IP. Возвращает `True`, если событие появилось
+    впервые.
+    """
+    total_before = connection.total_changes
+    connection.execute(
+        "INSERT INTO device_events ("
+        "device_key, event_code, event_page_count, office_code, ip, "
+        "first_seen_at, last_seen_at"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?) "
+        "ON CONFLICT(device_key, event_code, event_page_count) DO NOTHING",
+        (device_key, code, page_count, office_code, ip, seen_at, seen_at),
+    )
+    if connection.total_changes > total_before:
+        return True
+    connection.execute(
+        "UPDATE device_events SET last_seen_at = ?, "
+        "office_code = COALESCE(?, office_code), ip = COALESCE(?, ip) "
+        "WHERE device_key = ? AND event_code = ? AND event_page_count = ?",
+        (seen_at, office_code, ip, device_key, code, page_count),
+    )
+    return False
+
+
+def _import_legacy_snapshots(connection: sqlite3.Connection) -> None:
+    """Перенести историю старой схемы в `devices`, `snapshots` и события.
+
+    Строки `snapshots_legacy` получают ключ устройства по серийному номеру
+    или IP, из них восстанавливается текущее состояние аппаратов и журнал
+    ошибок из `events_json`. После успешного переноса временная таблица
+    удаляется, поэтому миграция выполняется ровно один раз.
+    """
+    if not _table_columns(connection, "snapshots_legacy"):
+        return
+
+    rows = connection.execute(
+        "SELECT id, timestamp, serial_number, ip, office_code, model, "
+        "page_count, toner_black, events_json FROM snapshots_legacy "
+        "ORDER BY id"
+    ).fetchall()
+
+    devices: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        ip = _text_or_none(row["ip"])
+        if ip is None:
+            continue
+        serial_number = _text_or_none(row["serial_number"])
+        device_key = resolve_device_key(serial_number, None, ip)
+        if device_key is None:
+            continue
+
+        scanned_at = _text_or_none(row["timestamp"]) or _now_iso()
+        office_code = _text_or_none(row["office_code"])
+        model = _text_or_none(row["model"])
+        page_count = _int_or_none(row["page_count"])
+        toner_black = _int_or_none(row["toner_black"])
+
+        connection.execute(
+            "INSERT INTO snapshots ("
+            "device_key, office_code, ip, scanned_at, page_count, toner_black"
+            ") VALUES (?, ?, ?, ?, ?, ?)",
+            (device_key, office_code, ip, scanned_at, page_count, toner_black),
+        )
+
+        legacy = devices.get(device_key)
+        if legacy is None:
+            devices[device_key] = {
+                "serial_number": serial_number,
+                "model": model,
+                "last_office_code": office_code,
+                "last_ip": ip,
+                "last_online_at": scanned_at,
+                "last_page_count": page_count,
+                "last_toner_black": toner_black,
+                "first_seen_at": scanned_at,
+                "last_seen_at": scanned_at,
+            }
+        else:
+            legacy["model"] = model or legacy["model"]
+            legacy["last_office_code"] = (
+                office_code or legacy["last_office_code"]
+            )
+            legacy["last_ip"] = ip
+            legacy["last_online_at"] = scanned_at
+            legacy["last_page_count"] = page_count
+            legacy["last_toner_black"] = toner_black
+            legacy["last_seen_at"] = scanned_at
+
+        for event in _events_from_json(row["events_json"]):
+            code = _text_or_none(event.get("code"))
+            if code is None:
+                continue
+            _upsert_event(
+                connection,
+                device_key,
+                code,
+                _int_or_none(event.get("page_count")) or 0,
+                office_code,
+                ip,
+                scanned_at,
+            )
+
+    for device_key, legacy in devices.items():
+        connection.execute(
+            "INSERT OR IGNORE INTO devices ("
+            "device_key, serial_number, model, last_office_code, last_ip, "
+            "last_status, last_online_at, missed_scans, last_page_count, "
+            "last_toner_black, first_seen_at, last_seen_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+            (
+                device_key,
+                legacy["serial_number"],
+                legacy["model"],
+                legacy["last_office_code"],
+                legacy["last_ip"],
+                STATUS_ONLINE,
+                legacy["last_online_at"],
+                legacy["last_page_count"],
+                legacy["last_toner_black"],
+                legacy["first_seen_at"],
+                legacy["last_seen_at"],
+            ),
+        )
+
+    connection.execute("DROP TABLE snapshots_legacy")
+
+
+def _snapshot_payload(data: dict[str, Any] | None) -> dict[str, Any]:
+    """Извлечь из снимка состояния поля для `devices` и `snapshots`.
+
+    Пустые и отсутствующие значения приводятся к `None`, поэтому в базе
+    не появляются строки-заглушки и нулевые MAC-адреса.
+    """
+    snapshot = data or {}
+    device_info = snapshot.get("device_info")
+    info = device_info if isinstance(device_info, dict) else {}
+    usage = snapshot.get("usage")
+    counters = usage if isinstance(usage, dict) else {}
+    jams = snapshot.get("jams")
+    jam_info = jams if isinstance(jams, dict) else {}
+
     return {
-        "id": row[0],
-        "timestamp": row[1],
-        "serial_number": row[2],
-        "ip": row[3],
-        "office_code": row[4],
-        "model": row[5],
-        "page_count": row[6],
-        "toner_black": row[7],
-        "events": _events_from_json(row[8]),
+        "serial_number": _text_or_none(info.get("serial_number")),
+        "mac_address": _normalize_mac(info.get("mac_address")),
+        "model": _text_or_none(snapshot.get("model")),
+        "product_number": _text_or_none(info.get("product_number")),
+        "firmware": _text_or_none(info.get("firmware")),
+        "hostname": _text_or_none(info.get("hostname")),
+        "page_count": _int_or_none(snapshot.get("page_count")),
+        "duplex_sheets": _int_or_none(counters.get("duplex_sheets")),
+        "copy_pages": _int_or_none(counters.get("copy_pages")),
+        "scan_total": _int_or_none(counters.get("scan_total")),
+        "toner_black": _toner_black(snapshot),
+        "jams_total": _int_or_none(jam_info.get("total")),
     }
+
+
+def _snapshot_page_count(snapshot: dict[str, Any]) -> int | None:
+    """Достать счётчик страниц из снимка напрямую или из `usage.total_pages`."""
+    page_count = _int_or_none(snapshot.get("page_count"))
+    if page_count is not None:
+        return page_count
+    usage = snapshot.get("usage")
+    if isinstance(usage, dict):
+        return _int_or_none(usage.get("total_pages"))
+    return None
+
+
+def _model_is_partial(model: str) -> bool:
+    """Проверить, относится ли модель к частично поддержанным (137fnw и т. п.)."""
+    compact = re.sub(r"[^0-9a-z]", "", model.lower())
+    return any(token in compact for token in _PARTIAL_MODELS)
+
+
+def evaluate_model_support(
+    model: str | None, snapshot: dict[str, Any] | None
+) -> bool:
+    """Оценить, полностью ли поддержана модель принтера парсером EWS.
+
+    Возвращает `False`, если:
+
+    1. модель пуста или равна `Неизвестная модель` — аппарат не опознан;
+    2. в снимке нет критичной телеметрии одновременно: счётчика страниц,
+       серийного номера и уровней тонера (значит, страницы EWS разобраны
+       не полностью);
+    3. модель входит в список известных частично поддержанных
+       (`137fnw`, `135w`, `135a`, `107a`), а счётчик страниц отсутствует.
+
+    В остальных случаях модель считается поддержанной и возвращается
+    `True`. Результат сохраняется в `devices.is_supported` и выводится в
+    колонке «Поддержка» окон базы и сводки Excel.
+    """
+    text = _text_or_none(model)
+    if text is None or text.casefold() == UNKNOWN_MODEL.casefold():
+        return False
+
+    data = snapshot or {}
+    page_count = _snapshot_page_count(data)
+    info = data.get("device_info")
+    serial = (
+        _text_or_none(info.get("serial_number"))
+        if isinstance(info, dict)
+        else None
+    )
+    toner = data.get("toner")
+    has_toner = isinstance(toner, dict) and bool(toner)
+
+    if not page_count and serial is None and not has_toner:
+        return False
+    if _model_is_partial(text) and not page_count:
+        return False
+    return True
+
+
+def _migrate_device_key(
+    connection: sqlite3.Connection,
+    target_key: str,
+    source_key: str,
+    serial_number: str | None,
+) -> None:
+    """Перенести историю временного ключа (`mac:`/`ip:`) в постоянный `sn:`.
+
+    Переносятся снимки, события и строка текущего состояния, после чего
+    временная запись удаляется. Если у найденного устройства уже известен
+    другой серийный номер, перенос пропускается: по этому адресу или MAC
+    работает другой аппарат, и его история не должна «переехать».
+    """
+    if source_key == target_key:
+        return
+
+    source = connection.execute(
+        "SELECT * FROM devices WHERE device_key = ?", (source_key,)
+    ).fetchone()
+    if source is not None:
+        source_serial = _text_or_none(source["serial_number"])
+        if (
+            source_serial is not None
+            and serial_number is not None
+            and source_serial.upper() != serial_number.upper()
+        ):
+            return
+
+    target = connection.execute(
+        "SELECT device_key FROM devices WHERE device_key = ?", (target_key,)
+    ).fetchone()
+
+    connection.execute(
+        "UPDATE snapshots SET device_key = ? WHERE device_key = ?",
+        (target_key, source_key),
+    )
+
+    for event in connection.execute(
+        "SELECT event_code, event_page_count, office_code, ip, "
+        "first_seen_at, last_seen_at FROM device_events "
+        "WHERE device_key = ?",
+        (source_key,),
+    ).fetchall():
+        connection.execute(
+            "INSERT INTO device_events ("
+            "device_key, event_code, event_page_count, office_code, ip, "
+            "first_seen_at, last_seen_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?) "
+            "ON CONFLICT(device_key, event_code, event_page_count) DO UPDATE "
+            "SET office_code = COALESCE(excluded.office_code, office_code), "
+            "ip = COALESCE(excluded.ip, ip), "
+            "first_seen_at = MIN(first_seen_at, excluded.first_seen_at), "
+            "last_seen_at = MAX(last_seen_at, excluded.last_seen_at)",
+            (
+                target_key,
+                event["event_code"],
+                event["event_page_count"],
+                event["office_code"],
+                event["ip"],
+                event["first_seen_at"],
+                event["last_seen_at"],
+            ),
+        )
+    connection.execute(
+        "DELETE FROM device_events WHERE device_key = ?", (source_key,)
+    )
+
+    if source is None:
+        return
+    if target is None:
+        connection.execute(
+            "UPDATE devices SET device_key = ? WHERE device_key = ?",
+            (target_key, source_key),
+        )
+        return
+
+    connection.execute(
+        "UPDATE devices SET "
+        "mac_address = COALESCE(mac_address, ?), "
+        "last_page_count = COALESCE(last_page_count, ?), "
+        "last_toner_black = COALESCE(last_toner_black, ?), "
+        "last_jams_total = COALESCE(last_jams_total, ?), "
+        "first_seen_at = MIN(first_seen_at, ?), "
+        "last_seen_at = MAX(last_seen_at, ?) "
+        "WHERE device_key = ?",
+        (
+            source["mac_address"],
+            source["last_page_count"],
+            source["last_toner_black"],
+            source["last_jams_total"],
+            source["first_seen_at"],
+            source["last_seen_at"],
+            target_key,
+        ),
+    )
+    connection.execute(
+        "DELETE FROM devices WHERE device_key = ?", (source_key,)
+    )
+
+
+def _save_online_result(
+    connection: sqlite3.Connection,
+    ip: str,
+    office_code: str | None,
+    data: dict[str, Any] | None,
+    events: list[dict[str, Any]],
+    now: str,
+    summary: DbSaveSummary,
+) -> str | None:
+    """Записать результат ONLINE-опроса в базу и вернуть ключ устройства.
+
+    Выполняет определение ключа, смарт-слияние временных ключей `mac:`/`ip:`
+    с постоянным `sn:`, обновление строки `devices`, добавление снимка в
+    `snapshots` и запись журнала событий. Смена кода офиса (когда известны
+    оба значения) фиксируется в `summary.relocated_devices`. Количество
+    новых для аппарата событий сохраняется в `devices.last_new_events`,
+    чтобы окно «База принтеров» показывало дельту последнего опроса.
+    """
+    payload = _snapshot_payload(data)
+    device_key = resolve_device_key(
+        payload["serial_number"], payload["mac_address"], ip
+    )
+    if device_key is None:
+        return None
+
+    serial_number = payload["serial_number"]
+    if serial_number is not None:
+        sources: list[str] = [f"{_IP_PREFIX}{ip}"]
+        if payload["mac_address"] is not None:
+            sources.insert(0, f"{_MAC_PREFIX}{payload['mac_address']}")
+        for source_key in sources:
+            _migrate_device_key(
+                connection, device_key, source_key, serial_number
+            )
+
+    previous = connection.execute(
+        "SELECT last_office_code FROM devices WHERE device_key = ?",
+        (device_key,),
+    ).fetchone()
+    if previous is not None and office_code is not None:
+        previous_office = _text_or_none(previous["last_office_code"])
+        if (
+            previous_office is not None
+            and previous_office != office_code
+            and device_key not in summary.relocated_devices
+        ):
+            summary.relocated_devices.append(device_key)
+
+    connection.execute(
+        _DEVICE_UPSERT_SQL,
+        (
+            device_key,
+            serial_number,
+            payload["mac_address"],
+            payload["model"],
+            payload["product_number"],
+            payload["firmware"],
+            payload["hostname"],
+            office_code,
+            ip,
+            STATUS_ONLINE,
+            now,
+            payload["page_count"],
+            payload["toner_black"],
+            payload["jams_total"],
+            1 if evaluate_model_support(payload["model"], data) else 0,
+            now,
+            now,
+        ),
+    )
+
+    connection.execute(
+        "INSERT INTO snapshots ("
+        "device_key, office_code, ip, scanned_at, page_count, duplex_sheets, "
+        "copy_pages, scan_total, toner_black, jams_total, raw_json"
+        ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (
+            device_key,
+            office_code,
+            ip,
+            now,
+            payload["page_count"],
+            payload["duplex_sheets"],
+            payload["copy_pages"],
+            payload["scan_total"],
+            payload["toner_black"],
+            payload["jams_total"],
+            json.dumps(data or {}, ensure_ascii=False, default=str),
+        ),
+    )
+
+    new_events: int = 0
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        code = _text_or_none(event.get("code"))
+        if code is None:
+            continue
+        if _upsert_event(
+            connection,
+            device_key,
+            code,
+            _int_or_none(event.get("page_count")) or 0,
+            office_code,
+            ip,
+            now,
+        ):
+            new_events += 1
+
+    summary.new_events += new_events
+    connection.execute(
+        "UPDATE devices SET last_new_events = ? WHERE device_key = ?",
+        (new_events, device_key),
+    )
+    summary.devices_updated += 1
+    return device_key
+
+
+def init_db(db_path: Path | None = None) -> None:
+    """Создать файл базы, таблицы и индексы, если их ещё нет.
+
+    Путь берётся из аргумента либо из пользовательских настроек
+    (`load_user_settings().db_path`). Каталог `data/` создаётся
+    автоматически; если обнаружена схема Этапа 1.x, история автоматически
+    переносится в новые таблицы, а отсутствующие колонки (включая
+    `is_supported`) добавляются миграцией без потери данных.
+    """
+    with _LOCK, _session(resolve_db_path(db_path)):
+        pass
+
+
+def save_scan_results(
+    results: list[PrinterScanResult],
+    events_by_ip: dict[str, list[dict[str, Any]]] | None = None,
+    db_path: Path | None = None,
+) -> DbSaveSummary:
+    """Сохранить результаты опроса в базу и вернуть сводку изменений.
+
+    Путь к базе берётся из аргумента либо из пользовательских настроек.
+    Сначала обрабатываются ONLINE-результаты: определяется ключ устройства,
+    выполняется смарт-слияние временных ключей, обновляется строка
+    `devices` (статус `ONLINE`, сброс пропусков, вычисленный признак
+    `is_supported`), добавляется снимок в `snapshots` и события из
+    `events_by_ip` в `device_events`.
+
+    Затем обрабатываются OFFLINE-результаты (кроме `NO_ROUTE`): если IP
+    совпадает с последним адресом известного устройства и оно не было
+    ONLINE в этом пакете, статус меняется на `OFFLINE`, а `missed_scans`
+    увеличивается на единицу. Снимки для оффлайн-аппаратов не пишутся.
+    """
+    summary = DbSaveSummary()
+    online_keys: set[str] = set()
+    events_map = events_by_ip or {}
+    now = _now_iso()
+
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        for result in results:
+            if result.status != STATUS_ONLINE:
+                continue
+            ip = _text_or_none(result.target.ip)
+            if ip is None:
+                continue
+            office = getattr(result.target, "office", None)
+            office_code = _text_or_none(getattr(office, "code", None))
+            device_key = _save_online_result(
+                connection,
+                ip,
+                office_code,
+                result.data,
+                events_map.get(ip) or [],
+                now,
+                summary,
+            )
+            if device_key is not None:
+                online_keys.add(device_key)
+
+        for result in results:
+            if result.status != STATUS_OFFLINE:
+                continue
+            ip = _text_or_none(result.target.ip)
+            if ip is None:
+                continue
+            rows = connection.execute(
+                "SELECT device_key FROM devices WHERE last_ip = ?", (ip,)
+            ).fetchall()
+            for row in rows:
+                device_key = str(row["device_key"])
+                if device_key in online_keys:
+                    continue
+                cursor = connection.execute(
+                    "UPDATE devices SET last_status = ?, "
+                    "missed_scans = missed_scans + 1, last_seen_at = ? "
+                    "WHERE device_key = ?",
+                    (STATUS_OFFLINE, now, device_key),
+                )
+                if cursor.rowcount > 0:
+                    summary.offline_marked += 1
+
+    return summary
+
+
+def _page_deltas(connection: sqlite3.Connection) -> dict[str, int | None]:
+    """Посчитать Δ пробега по двум последним снимкам каждого устройства.
+
+    Для каждого `device_key` берутся два последних снимка (по порядку
+    вставки): дельта равна разнице их `page_count`. Если снимков меньше
+    двух или хотя бы у одного не заполнен счётчик страниц, значение
+    остаётся `None` — для аппарата без истории дельта не вычисляется.
+    """
+    rows = connection.execute(
+        "SELECT device_key, page_count FROM snapshots "
+        "ORDER BY device_key, id DESC"
+    ).fetchall()
+
+    latest: dict[str, list[int | None]] = {}
+    for row in rows:
+        counts = latest.setdefault(str(row["device_key"]), [])
+        if len(counts) < 2:
+            counts.append(_int_or_none(row["page_count"]))
+
+    deltas: dict[str, int | None] = {}
+    for device_key, counts in latest.items():
+        if len(counts) == 2 and counts[0] is not None and counts[1] is not None:
+            deltas[device_key] = counts[0] - counts[1]
+        else:
+            deltas[device_key] = None
+    return deltas
+
+
+def is_consumable_event(code: str) -> bool:
+    """Проверить, относится ли код журнала к расходным материалам.
+
+    Информационные коды картриджей и тонера начинаются с «10.»:
+    неоригинальный картридж (`10.4000`), ошибка памяти или чипа
+    (`10.1000`, `10.3100`), неподдерживаемый картридж (`10.3300`),
+    низкий уровень тонера (`10.9200`). Аппаратные ошибки — замятия
+    `13.xxxx`, сканер `30.xxxx`, критические `49.xxxx` / `50.xxxx`,
+    `52.xxxx`, `99.xxxx` и другие — возвращают `False`, поэтому в
+    аналитике учитываются отдельно как аппаратные.
+    """
+    return str(code or "").strip().startswith(_CONSUMABLE_CODE_PREFIX)
+
+
+def _parse_period_date(value: str, field: str) -> datetime:
+    """Разобрать дату периода в формате `ГГГГ-ММ-ДД`.
+
+    При некорректном значении выбрасывается `ValueError` с понятным
+    русским текстом, чтобы окно аналитики показало его пользователю.
+    """
+    text = str(value).strip()
+    try:
+        return datetime.strptime(text, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(
+            f"{field} должна быть в формате ГГГГ-ММ-ДД: {text!r}"
+        ) from exc
+
+
+def _resolve_period_bounds(
+    days: int | None,
+    date_from: str | None,
+    date_to: str | None,
+) -> tuple[str | None, str | None, bool]:
+    """Определить границы периода аналитики и режим «с прошлого скана».
+
+    Возвращает кортеж `(нижняя_граница, верхняя_граница, только_два_снимка)`.
+    Произвольный диапазон (`date_from` и/или `date_to`) включает полные
+    сутки: с `00:00:00` даты начала по `23:59:59` даты окончания. Для
+    `days=0` границы не задаются, а признак `только_два_снимка` включает
+    сравнение двух последних снимков каждого аппарата. `days=None`
+    означает всё время, положительное число — последние `days` дней.
+    """
+    lower: str | None = None
+    upper: str | None = None
+    previous_only: bool = False
+
+    if date_from is not None or date_to is not None:
+        if date_from is not None:
+            start = _parse_period_date(date_from, "Дата начала")
+            lower = start.replace(
+                hour=0, minute=0, second=0, microsecond=0
+            ).isoformat(timespec="seconds")
+        if date_to is not None:
+            end = _parse_period_date(date_to, "Дата окончания")
+            upper = end.replace(
+                hour=23, minute=59, second=59, microsecond=0
+            ).isoformat(timespec="seconds")
+        if lower is not None and upper is not None and lower > upper:
+            raise ValueError("Дата начала периода позже даты окончания")
+        return lower, upper, False
+
+    if days is None:
+        return None, None, False
+    if isinstance(days, bool) or not isinstance(days, int):
+        raise ValueError("Количество дней периода должно быть целым числом")
+    if days == 0:
+        return None, None, True
+    if days < 0:
+        raise ValueError("Количество дней периода не может быть отрицательным")
+
+    moment = datetime.now() - timedelta(days=days)
+    return moment.isoformat(timespec="seconds"), None, False
+
+
+def _load_period_snapshots(
+    connection: sqlite3.Connection,
+    lower: str | None,
+    upper: str | None,
+    previous_only: bool,
+) -> dict[str, list[sqlite3.Row]]:
+    """Загрузить снимки периода, сгруппированные по ключу устройства.
+
+    В обычном режиме учитываются снимки в границах `lower`/`upper`, для
+    режима «с прошлого скана» (`previous_only`) читаются все снимки, а из
+    каждой группы остаются только два последних по порядку вставки.
+    """
+    query = (
+        "SELECT device_key, office_code, ip, scanned_at, page_count "
+        "FROM snapshots"
+    )
+    conditions: list[str] = []
+    params: list[str] = []
+    if not previous_only:
+        if lower is not None:
+            conditions.append("scanned_at >= ?")
+            params.append(lower)
+        if upper is not None:
+            conditions.append("scanned_at <= ?")
+            params.append(upper)
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    if previous_only:
+        query += " ORDER BY device_key, id"
+    else:
+        query += " ORDER BY device_key, scanned_at, id"
+
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in connection.execute(query, tuple(params)).fetchall():
+        grouped.setdefault(str(row["device_key"]), []).append(row)
+
+    if previous_only:
+        return {key: items[-2:] for key, items in grouped.items() if items}
+    return grouped
+
+
+def _load_period_events(
+    connection: sqlite3.Connection,
+    lower: str | None,
+    upper: str | None,
+) -> dict[str, list[sqlite3.Row]]:
+    """Загрузить события периода, сгруппированные по ключу устройства.
+
+    Событие относится к периоду по времени последнего появления
+    (`last_seen_at`): учитываются ошибки, актуальные в выбранном
+    интервале, а давно исправленные в дельту не попадают.
+    """
+    query = (
+        "SELECT device_key, event_code, office_code, last_seen_at "
+        "FROM device_events"
+    )
+    conditions: list[str] = []
+    params: list[str] = []
+    if lower is not None:
+        conditions.append("last_seen_at >= ?")
+        params.append(lower)
+    if upper is not None:
+        conditions.append("last_seen_at <= ?")
+        params.append(upper)
+    if conditions:
+        query += " WHERE " + " AND ".join(conditions)
+    query += " ORDER BY device_key, id"
+
+    grouped: dict[str, list[sqlite3.Row]] = {}
+    for row in connection.execute(query, tuple(params)).fetchall():
+        grouped.setdefault(str(row["device_key"]), []).append(row)
+    return grouped
+
+
+def _events_in_range(
+    rows: list[sqlite3.Row],
+    lower: str | None,
+    upper: str | None,
+) -> list[sqlite3.Row]:
+    """Отфильтровать события устройства по границам его периода."""
+    selected: list[sqlite3.Row] = []
+    for row in rows:
+        seen_at = _text_or_none(row["last_seen_at"])
+        if seen_at is None:
+            continue
+        if lower is not None and seen_at < lower:
+            continue
+        if upper is not None and seen_at > upper:
+            continue
+        selected.append(row)
+    return selected
+
+
+def _top_hardware_code(codes: list[str]) -> str | None:
+    """Вернуть самый частый аппаратный код; при равенстве — меньший."""
+    if not codes:
+        return None
+    counts: dict[str, int] = {}
+    for code in codes:
+        counts[code] = counts.get(code, 0) + 1
+    return min(counts.items(), key=lambda item: (-item[1], item[0]))[0]
+
+
+def get_period_analytics(
+    days: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    db_path: Path | None = None,
+) -> dict[str, Any]:
+    """Посчитать дельту пробега и ошибки парка за выбранный период.
+
+    Поддерживаются режимы:
+
+    1. Произвольный диапазон — когда задан `date_from` и/или `date_to`
+       (ISO-даты `ГГГГ-ММ-ДД`, включительно с `00:00:00` даты начала по
+       `23:59:59` даты окончания). Для каждого аппарата сравниваются
+       самый ранний и самый поздний снимок внутри диапазона.
+    2. Предустановленные окна: `days=None` — всё время, `days=7` или
+       `30` — последние `days` дней, `days=0` — «с прошлого скана»
+       (сравниваются два последних снимка каждого аппарата).
+
+    Коды `10.xxxx` (расходные материалы) не считаются аппаратными
+    ошибками и вынесены в отдельный счётчик (`is_consumable_event`).
+
+    Возвращает словарь с ключами `devices` (полная статистика по каждому
+    аппарату), `top_usage` (до пяти аппаратов с наибольшим приростом
+    страниц) и `top_errors` (до пяти аппаратов с наибольшим числом
+    аппаратных ошибок, без кодов `10.xxxx`).
+    """
+    lower, upper, previous_only = _resolve_period_bounds(
+        days, date_from, date_to
+    )
+
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        snapshots = _load_period_snapshots(
+            connection, lower, upper, previous_only
+        )
+        event_lower = None if previous_only else lower
+        event_upper = None if previous_only else upper
+        events = _load_period_events(connection, event_lower, event_upper)
+        device_rows = connection.execute(
+            "SELECT device_key, serial_number, model, last_office_code, "
+            "last_ip FROM devices"
+        ).fetchall()
+
+    devices_meta: dict[str, dict[str, Any]] = {
+        str(row["device_key"]): dict(row) for row in device_rows
+    }
+
+    devices: list[dict[str, Any]] = []
+    for device_key, rows in snapshots.items():
+        if not rows:
+            continue
+
+        start_row = rows[0]
+        end_row = rows[-1]
+        start_pages = _int_or_none(start_row["page_count"])
+        end_pages = _int_or_none(end_row["page_count"])
+        page_delta: int | None
+        if len(rows) < 2:
+            page_delta = (
+                None
+                if previous_only
+                else (0 if start_pages is not None else None)
+            )
+        elif start_pages is not None and end_pages is not None:
+            page_delta = end_pages - start_pages
+        else:
+            page_delta = None
+
+        meta = devices_meta.get(device_key) or {}
+        office_code = _text_or_none(meta.get("last_office_code"))
+        if office_code is None:
+            office_code = _text_or_none(end_row["office_code"])
+        ip = _text_or_none(meta.get("last_ip"))
+        if ip is None:
+            ip = _text_or_none(end_row["ip"])
+
+        seen_lower = lower
+        seen_upper = upper
+        if previous_only:
+            seen_lower = _text_or_none(start_row["scanned_at"])
+            seen_upper = _text_or_none(end_row["scanned_at"])
+        device_events = _events_in_range(
+            events.get(device_key, []), seen_lower, seen_upper
+        )
+
+        hardware_codes: list[str] = []
+        consumable_events_count: int = 0
+        locations: dict[str, None] = {}
+        for row in rows:
+            snapshot_office = _text_or_none(row["office_code"])
+            if snapshot_office is not None:
+                locations.setdefault(snapshot_office, None)
+        for event in device_events:
+            code = _text_or_none(event["event_code"]) or ""
+            if is_consumable_event(code):
+                consumable_events_count += 1
+            else:
+                hardware_codes.append(code)
+            event_office = _text_or_none(event["office_code"])
+            if event_office is not None:
+                locations.setdefault(event_office, None)
+
+        devices.append(
+            {
+                "device_key": device_key,
+                "office_code": office_code,
+                "ip": ip,
+                "model": _text_or_none(meta.get("model")),
+                "serial_number": _text_or_none(meta.get("serial_number")),
+                "start_pages": start_pages,
+                "end_pages": end_pages,
+                "page_delta": page_delta,
+                "hardware_errors_count": len(hardware_codes),
+                "consumable_events_count": consumable_events_count,
+                "top_hardware_code": _top_hardware_code(hardware_codes),
+                "location_history": list(locations),
+            }
+        )
+
+    devices.sort(
+        key=lambda item: (
+            str(item["office_code"] or ""),
+            str(item["ip"] or ""),
+        )
+    )
+
+    usage = [
+        item
+        for item in devices
+        if isinstance(item["page_delta"], int) and item["page_delta"] > 0
+    ]
+    usage.sort(key=lambda item: int(item["page_delta"]), reverse=True)
+
+    errors = [
+        item
+        for item in devices
+        if int(item["hardware_errors_count"]) > 0
+    ]
+    errors.sort(
+        key=lambda item: int(item["hardware_errors_count"]), reverse=True
+    )
+
+    return {
+        "devices": devices,
+        "top_usage": usage[:5],
+        "top_errors": errors[:5],
+    }
+
+
+def list_devices(db_path: Path | None = None) -> list[dict[str, Any]]:
+    """Вернуть текущее состояние всех известных устройств.
+
+    Строки упорядочены по коду офиса и IP-адресу, каждая представлена
+    словарём с колонками таблицы `devices` (включая `is_supported` —
+    признак полной поддержки модели парсером). Дополнительно вычисляются
+    ключи `page_delta` (разница пробега двух последних снимков, либо
+    `None`) и `last_new_events` (количество новых ошибок последнего
+    опроса). Путь к базе берётся из аргумента либо из пользовательских
+    настроек. Используется окном «База принтеров»
+    (`gui.views.devices_dialog`).
+    """
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        rows = connection.execute(
+            "SELECT * FROM devices ORDER BY last_office_code, last_ip"
+        ).fetchall()
+        deltas = _page_deltas(connection)
+
+    devices: list[dict[str, Any]] = []
+    for row in rows:
+        device = dict(row)
+        device_key = str(device.get("device_key") or "")
+        device["page_delta"] = deltas.get(device_key)
+        device["last_new_events"] = int(device.get("last_new_events") or 0)
+        device["is_supported"] = _int_or_none(device.get("is_supported"))
+        devices.append(device)
+    return devices
+
+
+def get_device_latest_report_data(
+    device_key: str,
+    db_path: Path | None = None,
+) -> tuple[str, dict[str, Any], list[dict[str, Any]]] | None:
+    """Вернуть последний снимок, IP и журнал ошибок выбранного устройства.
+
+    Используется переходом «Открыть в диагностике» из окна «База
+    принтеров»: первый элемент результата — последний известный IP-адрес,
+    второй — разобранный `snapshots.raw_json`, третий — дедуплицированный
+    журнал `device_events` в формате `{"code", "page_count", "timestamp"}`.
+    Если устройства или его снимка в базе нет, возвращается `None`.
+    """
+    key = _text_or_none(device_key)
+    if key is None:
+        return None
+
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        device = connection.execute(
+            "SELECT last_ip FROM devices WHERE device_key = ?", (key,)
+        ).fetchone()
+        snapshot_row = connection.execute(
+            "SELECT ip, raw_json FROM snapshots WHERE device_key = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (key,),
+        ).fetchone()
+        if snapshot_row is None:
+            return None
+        event_rows = connection.execute(
+            "SELECT event_code, event_page_count, last_seen_at "
+            "FROM device_events WHERE device_key = ? ORDER BY id",
+            (key,),
+        ).fetchall()
+
+    ip = _text_or_none(snapshot_row["ip"])
+    if ip is None and device is not None:
+        ip = _text_or_none(device["last_ip"])
+    if ip is None:
+        return None
+
+    snapshot: dict[str, Any] = {}
+    raw_json = snapshot_row["raw_json"]
+    if raw_json:
+        try:
+            parsed = json.loads(str(raw_json))
+        except (TypeError, json.JSONDecodeError):
+            parsed = None
+        if isinstance(parsed, dict):
+            snapshot = parsed
+
+    events = [
+        {
+            "code": event["event_code"],
+            "page_count": event["event_page_count"],
+            "timestamp": event["last_seen_at"],
+        }
+        for event in event_rows
+    ]
+    return ip, snapshot, events
+
+
+def delete_device(
+    device_key: str, db_path: Path | None = None
+) -> bool:
+    """Удалить устройство и всю его историю одной транзакцией.
+
+    Запись удаляется из `devices`, `snapshots` и `device_events`.
+    Возвращает `True`, если в базе были удалены какие-либо записи.
+    Путь к базе берётся из аргумента либо из пользовательских настроек.
+    """
+    key = _text_or_none(device_key)
+    if key is None:
+        return False
+
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        deleted = connection.execute(
+            "DELETE FROM devices WHERE device_key = ?", (key,)
+        ).rowcount
+        deleted += connection.execute(
+            "DELETE FROM snapshots WHERE device_key = ?", (key,)
+        ).rowcount
+        deleted += connection.execute(
+            "DELETE FROM device_events WHERE device_key = ?", (key,)
+        ).rowcount
+    return deleted > 0
+
+
+def save_snapshot(
+    ip: str,
+    office_code: str,
+    snapshot: dict[str, Any],
+    events: list[dict[str, Any]],
+    db_path: Path | None = None,
+) -> None:
+    """Сохранить снимок одного ONLINE-принтера (совместимость с Этапом 1.x).
+
+    Штатное сохранение выполняется пакетно через `save_scan_results`.
+    Функция оставлена для существующих вызовов: она добавляет строку в
+    `snapshots`, обновляет текущее состояние в `devices` и журнал
+    `device_events`, выполняя смарт-слияние ключей устройства. Путь к базе
+    берётся из аргумента либо из пользовательских настроек.
+    """
+    address = _text_or_none(ip)
+    if address is None:
+        return
+    summary = DbSaveSummary()
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        _save_online_result(
+            connection,
+            address,
+            _text_or_none(office_code),
+            snapshot,
+            events,
+            _now_iso(),
+            summary,
+        )
 
 
 def get_latest_snapshot(
     serial_number: str | None,
     ip: str,
-    db_path: Path = DEFAULT_DB_PATH,
+    db_path: Path | None = None,
 ) -> dict[str, Any] | None:
+    """Вернуть последний сохранённый снимок аппарата в формате Этапа 1.x.
+
+    Ключ устройства определяется по серийному номеру, затем по IP (резерв
+    для аппаратов без серийного номера). События возвращаются из
+    дедуплицированного журнала `device_events`, поэтому известные ошибки
+    не считаются новыми повторно. Если истории нет, возвращается `None`.
+    Путь к базе берётся из аргумента либо из пользовательских настроек.
     """
-    Вернуть последний сохранённый снимок принтера.
+    address = _text_or_none(ip)
+    if address is None:
+        return None
 
-    Сначала выполняется поиск по непустому серийному номеру (он однозначно
-    идентифицирует аппарат даже при смене IP), затем — по IP-адресу.
-    Запись выбирается по убыванию `id` (последняя сохранённая). Если в
-    истории нет ни одной подходящей записи, возвращается `None`.
-    Возвращаемый словарь содержит ключ `events` со списком событий.
-    """
-    serial = _text_or_none(serial_number)
+    device_key = resolve_device_key(serial_number, None, address)
+    if device_key is None:
+        return None
 
-    with _connect(db_path) as connection:
-        if serial is not None:
-            row = connection.execute(
-                f"{_SELECT_SQL} WHERE serial_number = ? "
-                "ORDER BY id DESC LIMIT 1",
-                (serial,),
-            ).fetchone()
-            if row is not None:
-                return _row_to_snapshot(row)
-
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
         row = connection.execute(
-            f"{_SELECT_SQL} WHERE ip = ? ORDER BY id DESC LIMIT 1",
-            (str(ip).strip(),),
+            "SELECT * FROM snapshots WHERE device_key = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (device_key,),
         ).fetchone()
+        if row is None and device_key != f"{_IP_PREFIX}{address}":
+            device_key = f"{_IP_PREFIX}{address}"
+            row = connection.execute(
+                "SELECT * FROM snapshots WHERE device_key = ? "
+                "ORDER BY id DESC LIMIT 1",
+                (device_key,),
+            ).fetchone()
+        if row is None:
+            return None
 
-    return _row_to_snapshot(row) if row is not None else None
+        stored_key = str(row["device_key"])
+        device = connection.execute(
+            "SELECT * FROM devices WHERE device_key = ?", (stored_key,)
+        ).fetchone()
+        event_rows = connection.execute(
+            "SELECT event_code, event_page_count, last_seen_at "
+            "FROM device_events WHERE device_key = ? ORDER BY id",
+            (stored_key,),
+        ).fetchall()
+
+    return {
+        "id": row["id"],
+        "timestamp": row["scanned_at"],
+        "serial_number": (
+            device["serial_number"] if device is not None else None
+        ),
+        "ip": row["ip"],
+        "office_code": row["office_code"],
+        "model": device["model"] if device is not None else None,
+        "page_count": row["page_count"],
+        "toner_black": row["toner_black"],
+        "events": [
+            {
+                "code": event["event_code"],
+                "page_count": event["event_page_count"],
+                "timestamp": event["last_seen_at"],
+            }
+            for event in event_rows
+        ],
+    }
 
 
-def get_known_ips(db_path: Path = DEFAULT_DB_PATH) -> set[str]:
+def get_known_ips(db_path: Path | None = None) -> set[str]:
+    """Вернуть IP-адреса, которые уже известны базе принтеров.
+
+    Объединяются последние адреса устройств, адреса из истории снимков и
+    IP из журнала ошибок. Помогает отличить реальный принтер, который
+    сейчас недоступен, от несуществующего адреса в диапазоне офиса. Путь
+    к базе берётся из аргумента либо из пользовательских настроек.
     """
-    Вернуть IP-адреса, которые уже встречались в истории снимков.
-
-    Помогает отличить реальный принтер, который сейчас недоступен, от
-    несуществующего адреса в диапазоне офиса: второй не показывается в
-    таблице парка как `OFFLINE`. Пустые значения и `NULL` пропускаются.
-    """
-    with _connect(db_path) as connection:
-        rows = connection.execute("SELECT DISTINCT ip FROM snapshots").fetchall()
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        rows = connection.execute(
+            "SELECT last_ip AS ip FROM devices "
+            "UNION SELECT ip FROM snapshots "
+            "UNION SELECT ip FROM device_events"
+        ).fetchall()
 
     known: set[str] = set()
     for row in rows:
-        text = _text_or_none(row[0])
+        text = _text_or_none(row["ip"])
         if text is not None:
             known.add(text)
     return known
 
 
 def _event_signature(event: dict[str, Any]) -> tuple[str, str]:
-    """
-    Собрать подпись события журнала: код и счётчик страниц либо время.
+    """Собрать подпись события журнала: код и счётчик страниц либо время.
 
     Подпись позволяет отличить повторную запись того же кода от нового
     появления ошибки: у нового события меняется счётчик страниц (или
@@ -247,8 +1588,7 @@ def compute_new_errors(
     current_events: list[dict[str, Any]],
     previous_snapshot: dict[str, Any] | None,
 ) -> list[str]:
-    """
-    Найти коды ошибок, которых не было в предыдущем сохранённом снимке.
+    """Найти коды ошибок, которых не было в предыдущем сохранённом снимке.
 
     Текущие события сравниваются с `previous_snapshot["events"]` по подписи
     «код + счётчик страниц или отметка времени». Возвращается список кодов

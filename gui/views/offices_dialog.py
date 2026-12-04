@@ -12,7 +12,7 @@ from tkinter import ttk
 
 import customtkinter as ctk
 
-from config.settings import OFFICES_FILE_PATH
+from config.user_settings import load_user_settings
 from connectors.registry import OfficeLocation, load_offices_table
 from gui import theme
 
@@ -68,7 +68,7 @@ class OfficesDialog(ctk.CTkToplevel):
 
         self._status = ctk.CTkLabel(
             self,
-            text=str(OFFICES_FILE_PATH),
+            text=load_user_settings().offices_file,
             anchor="w",
             font=("Segoe UI", 10),
             text_color=theme.TEXT_MUTED,
@@ -126,8 +126,9 @@ class OfficesDialog(ctk.CTkToplevel):
 
     def _reload_csv(self) -> None:
         """Перечитать CSV-реестр, обновить таблицу и уведомить приложение."""
+        offices_file = load_user_settings().offices_file
         try:
-            offices = load_offices_table(OFFICES_FILE_PATH)
+            offices = load_offices_table(offices_file)
         except (FileNotFoundError, ValueError) as exc:
             self._set_status(f"Реестр офисов: {exc}", error=True)
             return

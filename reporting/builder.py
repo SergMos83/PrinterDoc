@@ -5,7 +5,8 @@
 полученный снимок состояния (`connectors.ews_hp.get_hp_snapshot`) и журнал
 событий (`connectors.ews_hp.get_event_log`). Один и тот же отчёт
 используется для вывода в консоль, отправки на печать по порту 9100
-и сохранения в папку `reports/`.
+и сохранения в каталог отчётов (по умолчанию — `reports_dir` из
+пользовательских настроек `data/user_settings.json`).
 """
 
 import re
@@ -14,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from config.error_codes import resolve_error_code
+from config.user_settings import load_user_settings
 
 # Читаемые названия расходных материалов по их кодам.
 CONSUMABLE_LABELS: dict[str, str] = {
@@ -480,17 +482,24 @@ def save_report_to_file(
     ip: str,
     snapshot: dict[str, Any] | None = None,
     prefix: str | None = None,
-    reports_dir: str = "reports",
+    reports_dir: str | None = None,
 ) -> Path:
     """
     Сохранить текстовый отчёт в папку `reports_dir` и вернуть путь к файлу.
 
+    Если `reports_dir` не передан, каталог берётся из пользовательских
+    настроек (`load_user_settings().reports_dir`), поэтому окно
+    «Настройки» меняет место сохранения отчётов для GUI и CLI-скриптов.
     Если задан `prefix`, имя файла формируется как
     `{prefix}_{ГГГГ-ММ-ДД_ЧЧ-ММ-СС}.txt`. Иначе используется имя
     `{короткая модель}_{серийный номер}_{ip}.txt`; серийный номер
     добавляется только при наличии в снимке состояния.
     """
-    directory = Path(reports_dir)
+    directory = Path(
+        reports_dir
+        if reports_dir is not None
+        else load_user_settings().reports_dir
+    )
     directory.mkdir(parents=True, exist_ok=True)
 
     if prefix:

@@ -161,6 +161,19 @@ class ControlBar(ctk.CTkFrame):
         """Вернуть текст поля ручного ввода IP-адресов."""
         return self._ip_entry.get().strip()
 
+    def set_manual_ip_text(self, text: str) -> None:
+        """Записать IP-адрес в поле ручного ввода и показать корпоративный режим.
+
+        Используется переходом «Открыть в диагностике» из окна «База
+        принтеров»: адрес сохранённого аппарата подставляется в панель
+        управления, чтобы его можно было сразу перепроверить.
+        """
+        self._mode_switch.set(_MODE_CORPORATE)
+        self._show_mode(_MODE_CORPORATE)
+        self._ip_entry.delete(0, "end")
+        if text:
+            self._ip_entry.insert(0, text)
+
     def office_for(self, result: PrinterScanResult) -> OfficeLocation | None:
         """Найти офис принтера: цель опроса или подсеть реестра."""
         if result.target.office is not None:

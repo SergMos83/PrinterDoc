@@ -18,3 +18,11 @@ data/offices.csv
 data/offices.tsv
 data/printers.json
 data/printdoctor.db
+
+# --- База данных парка принтеров SQLite (создаётся локально) ---
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# --- Пользовательские настройки приложения (правятся в окне «Настройки») ---
+data/user_settings.json
