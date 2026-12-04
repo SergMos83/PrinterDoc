@@ -23,6 +23,7 @@ from typing import Any, Literal
 from connectors.ews_hp import get_event_log, get_hp_snapshot
 from connectors.raw_print import send_raw_print
 from connectors.registry import (
+    DEEP_SCAN_CONCURRENCY,
     OfficeLocation,
     PrinterScanResult,
     PrinterTarget,
@@ -31,6 +32,7 @@ from connectors.registry import (
     find_offices_by_codes,
     load_offices_table,
     parse_ips_argument,
+    split_cli_tokens,
 )
 from config.settings import (
     OFFICES_FILE_PATH,
@@ -38,7 +40,10 @@ from config.settings import (
     PRINTER_START_OCTET,
 )
 from reporting.builder import build_printer_report, save_report_to_file
-from storage.db import save_scan_results
+from storage.db import get_known_ips_for_office, save_scan_results
+
+# Одновременность обычного опроса диапазона офиса (без --deep).
+_SCAN_CONCURRENCY: int = 10
 
 
 async def inspect_printer(ip: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
@@ -234,6 +239,7 @@ async def _run_registry(
     office_code: str | Sequence[str] | None,
     count: int,
     raw_ips: str | Sequence[str] | None,
+    deep: bool = False,
 ) -> None:
     """
     Выполнить пакетный опрос принтеров по явным IP или по кодам локаций.
@@ -243,13 +249,22 @@ async def _run_registry(
     одна или несколько локаций, для каждой разворачивается диапазон от
     `PRINTER_START_OCTET` длиной `count` адресов, выполняется единый
     пакетный опрос, а результаты выводятся отдельно по каждому офису.
+
+    В обычном режиме к диапазону добавляются известные базе адреса офиса
+    (`get_known_ips_for_office`), поэтому ранее найденные DHCP-принтеры с
+    адресами `.80`, `.81`, `.151` опрашиваются автоматически. При
+    `deep=True` разворачивается вся подсеть `.1–.254` единственного офиса
+    с одновременностью `DEEP_SCAN_CONCURRENCY`.
+
     Ненайденные коды выводятся предупреждением, опрос найденных
     продолжается. Результаты записываются в базу принтеров, после чего
     выводится краткая сводка `[DB]`.
     """
     if raw_ips is not None:
         targets = parse_ips_argument(raw_ips)
-        results = await check_targets_batch(targets, include_events=True)
+        results = await check_targets_batch(
+            targets, concurrency=_SCAN_CONCURRENCY, include_events=True
+        )
         _save_results_to_db(results)
         await _print_scan_results(results)
         return
@@ -279,15 +294,23 @@ async def _run_registry(
 
     targets: list[PrinterTarget] = []
     for office in found_offices:
+        if deep:
+            targets.extend(expand_office_targets(office, deep_scan=True))
+            continue
         targets.extend(
             expand_office_targets(
                 office,
                 start_octet=PRINTER_START_OCTET,
                 count=count,
+                extra_ips=get_known_ips_for_office(office.code),
             )
         )
 
-    results = await check_targets_batch(targets, include_events=True)
+    results = await check_targets_batch(
+        targets,
+        concurrency=DEEP_SCAN_CONCURRENCY if deep else _SCAN_CONCURRENCY,
+        include_events=True,
+    )
     _save_results_to_db(results)
 
     grouped: dict[str, list[PrinterScanResult]] = {
@@ -298,8 +321,9 @@ async def _run_registry(
             grouped.setdefault(result.target.office.code, []).append(result)
 
     offline_range = (
-        PRINTER_START_OCTET,
-        PRINTER_START_OCTET + count - 1,
+        (1, 254)
+        if deep
+        else (PRINTER_START_OCTET, PRINTER_START_OCTET + count - 1)
     )
     for office in found_offices:
         await _print_office_results(
@@ -353,6 +377,14 @@ def _build_parser() -> argparse.ArgumentParser:
         help=(
             "количество проверяемых IP в 50-м диапазоне "
             f"(по умолчанию {PRINTER_SCAN_COUNT})"
+        ),
+    )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help=(
+            "полный опрос подсети офиса .1–.254 (только один код "
+            f"локации, одновременность {DEEP_SCAN_CONCURRENCY})"
         ),
     )
     parser.add_argument(
@@ -419,6 +451,13 @@ if __name__ == "__main__":
         parser.error("аргументы --office и --ips взаимоисключающие")
     if args.ip is None and args.office is None and args.ips is None:
         parser.error("укажите IP-адрес, --office или --ips")
+    if args.deep and args.office is None:
+        parser.error("аргумент --deep используется только вместе с --office")
+    if args.deep and len(split_cli_tokens(args.office)) != 1:
+        parser.error(
+            "--deep требует ровно один код локации, "
+            "чтобы не перебирать несколько подсетей"
+        )
 
     try:
         if args.ip is not None:
@@ -432,8 +471,9 @@ if __name__ == "__main__":
                     office_code=args.office,
                     count=args.count,
                     raw_ips=args.ips,
+                    deep=args.deep,
                 )
             )
-    except (FileNotFoundError, ValueError) as exc:
+    except (FileNotFoundError, ValueError, sqlite3.Error) as exc:
         print(f"Ошибка: {exc}", file=sys.stderr)
         sys.exit(1)

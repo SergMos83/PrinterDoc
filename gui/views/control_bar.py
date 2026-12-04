@@ -10,6 +10,7 @@
 
 import ipaddress
 from collections.abc import Callable
+from tkinter import BooleanVar
 from typing import Any
 
 import customtkinter as ctk
@@ -86,6 +87,20 @@ class ControlBar(ctk.CTkFrame):
             frame, offices=self._offices, width=250
         )
         self._office_select.pack(side="left")
+        self._deep_scan_var = BooleanVar(master=frame, value=False)
+        ctk.CTkCheckBox(
+            frame,
+            text="Полная подсеть (1–254)",
+            variable=self._deep_scan_var,
+            height=28,
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            border_color=theme.BORDER,
+            checkbox_width=18,
+            checkbox_height=18,
+        ).pack(side="left", padx=(8, 0))
         self._ip_entry = ctk.CTkEntry(
             frame, placeholder_text="10.15.21.50, 10.15.22.50...",
             height=32, fg_color=theme.BACKGROUND, border_color=theme.BORDER,
@@ -156,6 +171,19 @@ class ControlBar(ctk.CTkFrame):
     def selected_codes(self) -> list[str]:
         """Вернуть коды офисов, выбранных в мультивыборе."""
         return self._office_select.get_selected_codes()
+
+    def deep_scan_checked(self) -> bool:
+        """Вернуть состояние флажка «Полная подсеть (1–254)»."""
+        return bool(self._deep_scan_var.get())
+
+    def set_deep_scan(self, enabled: bool) -> None:
+        """Включить или выключить флажок полного опроса подсети.
+
+        После завершения глубокого сканирования главное окно снимает
+        флажок, чтобы следующее нажатие «Проверить» работало в быстром
+        режиме `.50–.5x` с известными адресами офиса.
+        """
+        self._deep_scan_var.set(enabled)
 
     def manual_ip_text(self) -> str:
         """Вернуть текст поля ручного ввода IP-адресов."""

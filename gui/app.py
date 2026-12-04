@@ -35,6 +35,7 @@ from config.user_settings import UserSettings, load_user_settings
 from connectors.collector import collect_fleet_gently, export_fleet_to_excel
 from connectors.local_discovery import discover_local_subnet_printers
 from connectors.registry import (
+    DEEP_SCAN_CONCURRENCY,
     OfficeLocation,
     PrinterScanResult,
     PrinterTarget,
@@ -60,6 +61,7 @@ from storage.db import (
     DbSaveSummary,
     get_device_latest_report_data,
     get_known_ips,
+    get_known_ips_for_office,
     init_db,
     save_scan_results,
 )
@@ -122,6 +124,7 @@ class PrintDoctorApp(ctk.CTk):
         self._offices: list[OfficeLocation] = []
         self._scan_running: bool = False
         self._local_scan_running: bool = False
+        self._deep_scan_active: bool = False
         self._scan_total: int = 0
         self._scan_done: int = 0
         self._offices_dialog: OfficesDialog | None = None
@@ -215,7 +218,7 @@ class PrintDoctorApp(ctk.CTk):
             text_color=theme.TEXT_PRIMARY, command=self._open_settings_dialog,
         ).grid(row=0, column=6, sticky="w", padx=4)
         ctk.CTkLabel(
-            header, text="Stage 2.3", font=("Segoe UI", 9),
+            header, text="Stage 2.4", font=("Segoe UI", 9),
             text_color=theme.TEXT_MUTED,
         ).grid(row=0, column=8, sticky="e", padx=(0, 16))
 
@@ -291,36 +294,65 @@ class PrintDoctorApp(ctk.CTk):
         self.destroy()
 
     def _on_check_corporate(self) -> None:
-        """Запустить проверку выбранных офисов и ручных IP-адресов."""
+        """Запустить проверку выбранных офисов и ручных IP-адресов.
+
+        Флажок «Полная подсеть (1–254)» включает глубокий опрос всех
+        адресов одного офиса. Если при этом выбрано несколько локаций,
+        выводится предупреждение и опрос не начинается: полный перебор
+        нескольких подсетей сразу создаёт лишнюю нагрузку. После
+        завершения глубокого опроса флажок снимается автоматически.
+        """
+        deep = self._controls.deep_scan_checked()
+        if deep and len(self._selected_offices()) != 1:
+            messagebox.showwarning(
+                "Полная подсеть (1–254)",
+                "Полный опрос подсети 1–254 выполняется только для одного "
+                "офиса. Оставьте выбранным ровно один код локации.",
+                parent=self,
+            )
+            return
         try:
-            targets, manual_ips = self._corporate_targets()
-        except ValueError as exc:
+            targets, manual_ips = self._corporate_targets(deep_scan=deep)
+        except (OSError, sqlite3.Error, ValueError) as exc:
             self._controls.set_progress_text(f"Ошибка: {exc}")
             return
         self._fleet.set_manual_ips(manual_ips)
-        self._begin_scan(targets)
+        self._begin_scan(targets, deep_scan=deep)
 
-    def _corporate_targets(self) -> tuple[list[PrinterTarget], set[str]]:
+    def _selected_offices(self) -> list[OfficeLocation]:
+        """Вернуть локации реестра, выбранные в мультивыборе офисов."""
+        selected = set(self._controls.selected_codes())
+        return [office for office in self._offices if office.code in selected]
+
+    def _corporate_targets(
+        self, deep_scan: bool = False
+    ) -> tuple[list[PrinterTarget], set[str]]:
         """
         Собрать цели опроса корпоративного режима и введённые вручную IP.
 
         Для каждого выбранного офиса разворачивается настроенный диапазон
-        адресов (`expand_office_targets`), затем добавляются IP из поля
-        ручного ввода. Дубликаты удаляются с сохранением порядка,
-        некорректный IP приводит к `ValueError`.
+        адресов (`expand_office_targets`) с добавлением известных базе
+        адресов офиса (`get_known_ips_for_office`), поэтому DHCP-принтеры
+        с нестандартными адресами (`.80`, `.81`, `.151`) опрашиваются
+        вместе с диапазоном `.50–.5x`. При `deep_scan=True` разворачивается
+        вся подсеть офиса `.1–.254`, а известные адреса не нужны. Затем
+        добавляются IP из поля ручного ввода. Дубликаты удаляются с
+        сохранением порядка, некорректный IP приводит к `ValueError`.
         """
         targets: list[PrinterTarget] = []
-        selected = set(self._controls.selected_codes())
         settings = load_user_settings()
-        for office in self._offices:
-            if office.code in selected:
-                targets.extend(
-                    expand_office_targets(
-                        office,
-                        start_octet=settings.start_octet,
-                        count=settings.scan_count,
-                    )
+        for office in self._selected_offices():
+            if deep_scan:
+                targets.extend(expand_office_targets(office, deep_scan=True))
+                continue
+            targets.extend(
+                expand_office_targets(
+                    office,
+                    start_octet=settings.start_octet,
+                    count=settings.scan_count,
+                    extra_ips=get_known_ips_for_office(office.code),
                 )
+            )
 
         manual_ips: set[str] = set()
         manual = self._controls.manual_ip_text()
@@ -363,8 +395,16 @@ class PrintDoctorApp(ctk.CTk):
         self._controls.set_progress(1.0)
         self._controls.set_progress_text(f"Найдено принтеров: {len(printers)}")
 
-    def _begin_scan(self, targets: list[PrinterTarget]) -> None:
-        """Запустить опрос целей порциями в фоновом цикле событий."""
+    def _begin_scan(
+        self, targets: list[PrinterTarget], deep_scan: bool = False
+    ) -> None:
+        """Запустить опрос целей порциями в фоновом цикле событий.
+
+        При `deep_scan=True` (полная подсеть `.1–.254`) одновременность
+        снижается до `DEEP_SCAN_CONCURRENCY`, а признак активного
+        глубокого опроса запоминается, чтобы по завершении автоматически
+        снять флажок «Полная подсеть (1–254)».
+        """
         if self._scan_running:
             return
         if not targets:
@@ -372,6 +412,7 @@ class PrintDoctorApp(ctk.CTk):
             return
         self._fleet.set_known_ips(get_known_ips())
         self._scan_running = True
+        self._deep_scan_active = deep_scan
         self._scan_total = len(targets)
         self._scan_done = 0
         self._db_updated = 0
@@ -382,20 +423,27 @@ class PrintDoctorApp(ctk.CTk):
         self._controls.set_progress(0.0)
         self._controls.set_progress_text(f"Проверка: 0 из {self._scan_total}")
         self._controls.set_check_buttons_enabled(False)
-        asyncio.run_coroutine_threadsafe(self._scan_targets(targets), self._loop)
+        concurrency = DEEP_SCAN_CONCURRENCY if deep_scan else _SCAN_CONCURRENCY
+        asyncio.run_coroutine_threadsafe(
+            self._scan_targets(targets, concurrency), self._loop
+        )
 
-    async def _scan_targets(self, targets: list[PrinterTarget]) -> None:
+    async def _scan_targets(
+        self, targets: list[PrinterTarget], concurrency: int = _SCAN_CONCURRENCY
+    ) -> None:
         """Опросить цели порциями, сохранить результаты в базу и в UI.
 
         Каждая порция сначала записывается в SQLite в отдельном потоке
         (`asyncio.to_thread`), затем результаты и сводка базы передаются в
-        главный поток через `after`.
+        главный поток через `after`. Одновременность задаёт вызывающий код:
+        быстрый диапазон офиса — `_SCAN_CONCURRENCY`, полная подсеть —
+        `DEEP_SCAN_CONCURRENCY`.
         """
         for start in range(0, len(targets), _SCAN_CHUNK_SIZE):
             chunk = targets[start:start + _SCAN_CHUNK_SIZE]
             results = await check_targets_batch(
                 chunk,
-                concurrency=_SCAN_CONCURRENCY,
+                concurrency=concurrency,
                 include_events=True,
                 check_db_delta=True,
             )
@@ -429,8 +477,16 @@ class PrintDoctorApp(ctk.CTk):
                 self._fleet.select(first_online.target.ip)
 
     def _finish_scan(self) -> None:
-        """Завершить опрос: показать сводку базы и вернуть кнопки в работу."""
+        """Завершить опрос: показать сводку базы и вернуть кнопки в работу.
+
+        Если опрос был глубоким (вся подсеть `.1–.254`), флажок «Полная
+        подсеть (1–254)» снимается, поэтому следующее нажатие «Проверить»
+        снова работает в быстром режиме.
+        """
         self._scan_running = False
+        if self._deep_scan_active:
+            self._deep_scan_active = False
+            self._controls.set_deep_scan(False)
         self._controls.set_progress(1.0)
         self._controls.set_progress_text(self._db_status_text())
         self._controls.set_check_buttons_enabled(True)

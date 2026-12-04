@@ -1569,6 +1569,55 @@ def get_known_ips(db_path: Path | None = None) -> set[str]:
     return known
 
 
+def _ip_sort_key(address: str) -> tuple[int, int, int, int]:
+    """Вернуть ключ сортировки IPv4-адреса по числовым октетам.
+
+    Адрес вида `10.15.21.80` превращается в `(10, 15, 21, 80)`, поэтому
+    `.80` идёт раньше `.151`. Некорректная строка получает нулевой ключ и
+    не мешает сортировке остальных адресов.
+    """
+    parts = address.split(".")
+    if len(parts) != 4 or not all(part.isdigit() for part in parts):
+        return (0, 0, 0, 0)
+    first, second, third, fourth = (int(part) for part in parts)
+    return (first, second, third, fourth)
+
+
+def get_known_ips_for_office(
+    office_code: str,
+    db_path: Path | None = None,
+) -> list[str]:
+    """Вернуть последние IP-адреса принтеров, найденных в указанном офисе.
+
+    Из таблицы `devices` читаются непустые `last_ip` аппаратов, у которых
+    `last_office_code` совпадает с кодом офиса без учёта регистра. Так
+    DHCP-принтеры с нестандартными адресами (`.80`, `.81`, `.151`) всегда
+    попадают в обычный опрос диапазона `.50–.5x` и не теряются после
+    смены адреса. Дубликаты удаляются, результат сортируется по возрастанию
+    октетов. Путь к базе берётся из аргумента либо из пользовательских
+    настроек.
+    """
+    code = _text_or_none(office_code)
+    if code is None:
+        return []
+
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        rows = connection.execute(
+            "SELECT DISTINCT last_ip FROM devices "
+            "WHERE UPPER(last_office_code) = UPPER(?) "
+            "AND last_ip IS NOT NULL AND TRIM(last_ip) <> ''",
+            (code,),
+        ).fetchall()
+
+    addresses: list[str] = []
+    for row in rows:
+        text = _text_or_none(row["last_ip"])
+        if text is not None and text not in addresses:
+            addresses.append(text)
+    addresses.sort(key=_ip_sort_key)
+    return addresses
+
+
 def _event_signature(event: dict[str, Any]) -> tuple[str, str]:
     """Собрать подпись события журнала: код и счётчик страниц либо время.
 

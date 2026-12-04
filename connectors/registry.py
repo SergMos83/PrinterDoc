@@ -58,6 +58,14 @@ _TAB: str = "\t"
 _TCP_PROBE_PORT: int = 80
 _TCP_PROBE_TIMEOUT: float = 2.0
 
+# Одновременность глубокого опроса подсети (1–254): низкая, чтобы полный
+# перебор одного офиса занимал ~12–15 секунд без всплесков нагрузки.
+DEEP_SCAN_CONCURRENCY: int = 5
+
+# Границы полного опроса подсети офиса (все хосты от .1 до .254).
+_DEEP_SCAN_FIRST_OCTET: int = 1
+_DEEP_SCAN_LAST_OCTET: int = 254
+
 
 @dataclass(slots=True)
 class OfficeLocation:
@@ -251,39 +259,69 @@ def expand_office_targets(
     office: OfficeLocation,
     start_octet: int = PRINTER_START_OCTET,
     count: int = PRINTER_SCAN_COUNT,
+    deep_scan: bool = False,
+    extra_ips: Sequence[str] | None = None,
 ) -> list[PrinterTarget]:
     """
     Сформировать список IP-адресов для опроса в подсети локации.
 
-    Адреса идут последовательно от `start_octet` (по умолчанию `.50`) в
-    количестве `count`. Последний октет не должен превышать `254`, иначе
-    выбрасывается `ValueError`.
+    В обычном режиме адреса идут последовательно от `start_octet` (по
+    умолчанию `.50`) в количестве `count`. Последний октет не должен
+    превышать `254`, иначе выбрасывается `ValueError`. Дополнительно в
+    конец списка добавляются корректные адреса `extra_ips`, принадлежащие
+    подсети локации: так в обычный опрос всегда попадают ранее найденные
+    DHCP-принтеры с нестандартными адресами (`.80`, `.81`, `.151`).
+    Некорректные и чужие подсети адреса игнорируются, дубликаты удаляются
+    с сохранением порядка появления.
+
+    При `deep_scan=True` формируются все хосты подсети от `.1` до `.254`:
+    параметры `start_octet` и `count` игнорируются, а `extra_ips` не нужны,
+    потому что полный диапазон уже содержит любой известный адрес.
     """
-    if count < 1:
-        raise ValueError(
-            "Количество адресов для опроса должно быть не меньше 1"
-        )
-    if not 1 <= start_octet <= 254:
-        raise ValueError(
-            f"Начальный октет должен быть в диапазоне 1–254: {start_octet}"
-        )
-
-    end_octet = start_octet + count - 1
-    if end_octet > 254:
-        raise ValueError(
-            f"Диапазон .{start_octet}–.{end_octet} выходит за пределы "
-            "подсети (максимальный последний октет — .254)"
-        )
-
     network = ipaddress.IPv4Network(f"{office.subnet}/24", strict=False)
     base = int(network.network_address)
-    return [
+
+    if deep_scan:
+        octets = range(_DEEP_SCAN_FIRST_OCTET, _DEEP_SCAN_LAST_OCTET + 1)
+    else:
+        if count < 1:
+            raise ValueError(
+                "Количество адресов для опроса должно быть не меньше 1"
+            )
+        if not 1 <= start_octet <= 254:
+            raise ValueError(
+                f"Начальный октет должен быть в диапазоне 1–254: {start_octet}"
+            )
+
+        end_octet = start_octet + count - 1
+        if end_octet > 254:
+            raise ValueError(
+                f"Диапазон .{start_octet}–.{end_octet} выходит за пределы "
+                "подсети (максимальный последний октет — .254)"
+            )
+        octets = range(start_octet, end_octet + 1)
+
+    targets = [
         PrinterTarget(
             ip=str(ipaddress.IPv4Address(base + octet)),
             office=office,
         )
-        for octet in range(start_octet, end_octet + 1)
+        for octet in octets
     ]
+    if deep_scan or not extra_ips:
+        return targets
+
+    seen: set[str] = {target.ip for target in targets}
+    for raw_ip in extra_ips:
+        try:
+            address = ipaddress.IPv4Address(str(raw_ip).strip())
+        except ValueError:
+            continue
+        if address not in network or str(address) in seen:
+            continue
+        seen.add(str(address))
+        targets.append(PrinterTarget(ip=str(address), office=office))
+    return targets
 
 
 def split_cli_tokens(raw_values: str | Sequence[str]) -> list[str]:
