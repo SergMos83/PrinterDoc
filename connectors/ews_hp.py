@@ -10,12 +10,13 @@ from typing import Any
 import aiohttp
 from aiohpprinter import HpPrinter, HpPrinterError
 
-from config.settings import EWS_TIMEOUT
+from config.settings import EWS_TIMEOUT, NON_PRINTER_KEYWORDS, PRINTER_KEYWORDS
 from connectors.ews_legacy import (
     get_legacy_event_log,
     get_legacy_hp_data,
     title_is_printer,
 )
+from connectors.ews_sws import get_sws_snapshot
 
 # Содержимое тега <title> главной страницы EWS (без учёта регистра).
 _HTML_TITLE_RE: re.Pattern[str] = re.compile(
@@ -27,6 +28,38 @@ _HTML_TITLE_RE: re.Pattern[str] = re.compile(
 _TRAILING_IP_RE: re.Pattern[str] = re.compile(
     r"(?:\s*\b\d{1,3}(?:\.\d{1,3}){3})\s*$"
 )
+
+# Схемы опроса EWS: сначала HTTP (80), при сбое или пустом ответе — HTTPS
+# (443, `ssl=False`). Часть прошивок отключает HTTP и отвечает только по
+# защищённой схеме с самоподписанным сертификатом.
+_SCHEMES: tuple[str, ...] = ("http", "https")
+
+# LEDM-эндпоинты HP EWS, которые опрашиваются при каждом снимке.
+_CONFIG_PATH: str = "/DevMgmt/ProductConfigDyn.xml"
+_USAGE_PATH: str = "/DevMgmt/ProductUsageDyn.xml"
+_LOGS_PATH: str = "/DevMgmt/ProductLogsDyn.xml"
+
+# Порт прямой печати JetDirect: в глубоком сне EWS отключён, но порт открыт.
+_JETDIRECT_PORT: int = 9100
+
+# Таймаут быстрой проверки порта 9100, секунды.
+_JETDIRECT_TIMEOUT: float = 1.5
+
+# Статусы аппарата, который отвечает в сети, но не отдаёт телеметрию.
+DEEP_SLEEP_STATUS: str = "Deep Sleep (TCP 9100)"
+EWS_LOCKED_STATUS: str = "EWS Locked (401/403)"
+
+# Заголовки ответа, по которым определяется принадлежность EWS принтеру
+# при закрытом паролем доступе (401/403): имя сервера и realm авторизации.
+_LOCK_EVIDENCE_HEADERS: tuple[str, ...] = (
+    "Server",
+    "WWW-Authenticate",
+    "X-Powered-By",
+)
+
+# Сколько символов тела ответа 401/403 анализировать на признаки принтера.
+_LOCK_BODY_LIMIT: int = 2000
+
 
 
 def _local_name(tag: str) -> str:
@@ -205,6 +238,169 @@ async def _fetch_xml(
         return None
 
 
+async def _fetch_xml_endpoint(
+    session: aiohttp.ClientSession, ip: str, path: str
+) -> ET.Element | None:
+    """Загрузить LEDM-эндпоинт EWS по HTTP, при неудаче — по HTTPS (443).
+
+    Некоторые прошивки (в том числе Samsung-совместимые HP 137/135/107)
+    отключают HTTP или отвечают на порту 80 пустой страницей. Повтор
+    выполняется после сетевой ошибки, редиректа на HTTPS или не-200
+    статуса, поэтому снимок не теряет данные на таких аппаратах.
+    """
+    for scheme in _SCHEMES:
+        root = await _fetch_xml(session, f"{scheme}://{ip}{path}")
+        if root is not None:
+            return root
+    return None
+
+
+async def is_jetdirect_open(ip: str) -> bool:
+    """Быстро проверить, открыт ли порт прямой печати 9100 (JetDirect).
+
+    Используется защитой от глубокого сна: в спящем режиме принтер
+    отключает встроенный веб-сервер, но продолжает слушать порт 9100.
+    Открытый порт означает, что аппарат в сети, поэтому он получает
+    статус `ONLINE` и не накапливает `missed_scans`. Ожидание соединения
+    ограничено `_JETDIRECT_TIMEOUT` секундами (1,5 с).
+    """
+    try:
+        _reader, writer = await asyncio.wait_for(
+            asyncio.open_connection(ip, _JETDIRECT_PORT),
+            timeout=_JETDIRECT_TIMEOUT,
+        )
+    except (asyncio.TimeoutError, OSError):
+        return False
+
+    writer.close()
+    try:
+        await writer.wait_closed()
+    except OSError:
+        # Разрыв при закрытии пробного соединения не влияет на результат.
+        pass
+    return True
+
+
+def minimal_online_snapshot(
+    status: str, *, is_supported: bool | None = None
+) -> dict[str, Any]:
+    """Собрать минимальный ONLINE-снимок аппарата без телеметрии.
+
+    Используется для устройств, которые отвечают в сети, но не отдают
+    данные: закрытый паролем EWS (`401`/`403`) и глубокий сон (открыт
+    только порт 9100). Модель, серийный номер, MAC и счётчик страниц
+    остаются пустыми (`None`), поэтому в базе сохраняются ранее известные
+    значения (смарт-слияние по `COALESCE`), а `missed_scans` сбрасывается.
+
+    Параметр `is_supported` задаёт признак поддержки модели: `False` для
+    закрытого EWS (телеметрия недоступна), `None` — не переопределять
+    прежнее значение (глубокий сон).
+    """
+    snapshot: dict[str, Any] = {
+        "model": "",
+        "status": status,
+        "toner": {},
+        "page_count": None,
+        "device_info": {
+            "serial_number": None,
+            "product_number": None,
+            "firmware": None,
+            "hostname": None,
+            "mac_address": None,
+        },
+        "usage": {
+            "total_pages": None,
+            "duplex_sheets": None,
+            "copy_pages": None,
+            "scan_total": None,
+            "scan_flatbed": None,
+            "scan_adf": None,
+        },
+        "capabilities": {"is_mfp": False, "has_adf": False},
+        "jams": {},
+    }
+    if is_supported is not None:
+        snapshot["is_supported"] = is_supported
+    return snapshot
+
+
+async def _read_http_status(
+    session: aiohttp.ClientSession, url: str
+) -> tuple[int, str]:
+    """Запросить URL и вернуть HTTP-статус и признаки принадлежности принтеру.
+
+    Для не-200 ответов вторым элементом возвращается текстовая «улика»:
+    заголовки `Server`/`WWW-Authenticate`/`X-Powered-By` и первые
+    `_LOCK_BODY_LIMIT` символов тела. Для 200 и при сетевой ошибке улика
+    пустая — статус уже достаточен для решения.
+    """
+    try:
+        async with session.get(url, ssl=False) as response:
+            status = response.status
+            if status == 200:
+                return status, ""
+            evidence = " ".join(
+                str(response.headers.get(name) or "")
+                for name in _LOCK_EVIDENCE_HEADERS
+            )
+            body = await response.text(errors="ignore")
+    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        return 0, ""
+    return status, f"{evidence} {body[:_LOCK_BODY_LIMIT]}"
+
+
+def _looks_like_printer(text: str) -> bool:
+    """Определить по заголовкам и телу ответа, что EWS принадлежит принтеру.
+
+    Используются общие списки `NON_PRINTER_KEYWORDS` и `PRINTER_KEYWORDS`
+    из `config.settings`: страницы IP-камер, видеорегистраторов и сетевого
+    оборудования не принимаются за принтер, а незнакомые вендоры
+    принтеров не блокируются.
+    """
+    lowered = str(text or "").casefold()
+    if not lowered.strip():
+        return False
+    if any(keyword in lowered for keyword in NON_PRINTER_KEYWORDS):
+        return False
+    return any(keyword in lowered for keyword in PRINTER_KEYWORDS)
+
+
+async def _locked_ews_snapshot(
+    session: aiohttp.ClientSession, ip: str
+) -> dict[str, Any] | None:
+    """Собрать минимальный снимок, если EWS закрыт паролем (401/403).
+
+    Сначала выполняется попытка прочитать незапароленные
+    `/DevMgmt/ProductConfigDyn.xml` и `/DevMgmt/ProductUsageDyn.xml`
+    (по HTTP, затем по HTTPS). Если оба эндпоинта ответили `401`/`403`,
+    но заголовки или тело ответа указывают на принтер, возвращается
+    минимальный снимок `ONLINE` со статусом `EWS Locked (401/403)` и
+    `is_supported=False`: живой аппарат не должен накапливать
+    `missed_scans` и уходить в архив из-за закрытого паролем интерфейса.
+
+    Возвращает `None`, если хотя бы один эндпоинт отдал данные (это не
+    «закрытый» EWS) либо ответ не опознан как принтер.
+    """
+    paths = (_CONFIG_PATH, _USAGE_PATH)
+    for scheme in _SCHEMES:
+        locked = 0
+        evidence: list[str] = []
+        for path in paths:
+            status, text = await _read_http_status(
+                session, f"{scheme}://{ip}{path}"
+            )
+            if status == 200:
+                return None
+            if status in (401, 403):
+                locked += 1
+                evidence.append(text)
+        if locked == len(paths) and _looks_like_printer(" ".join(evidence)):
+            return minimal_online_snapshot(
+                EWS_LOCKED_STATUS, is_supported=False
+            )
+    return None
+
+
 def _network_root_cause(error: BaseException) -> BaseException | None:
     """
     Найти исходную сетевую ошибку в цепочке причин исключения.
@@ -238,33 +434,35 @@ async def _fetch_html_title_model(
     отбрасывается: `"HP LaserJet Professional M1214nfh MFP\\t10.15.21.51"`
     превращается в `"HP LaserJet Professional M1214nfh MFP"`.
 
-    Запрос выполняется с таймаутом сессии. Возвращает очищенное название
+    Запрос выполняется с таймаутом сессии, сначала по HTTP, затем по HTTPS
+    (прошивки с отключённым портом 80). Возвращает очищенное название
     модели либо `None`, если страница недоступна, ответила не-200 статусом
     или заголовок не распознан. Заголовок принимается только при прохождении
     проверки `connectors.ews_legacy.title_is_printer`: страницы IP-камер,
     видеорегистраторов и сетевого оборудования («NETSurveillance WEB»,
     «MikroTik RouterOS») моделью принтера не считаются.
     """
-    url = f"http://{ip}/"
+    for scheme in _SCHEMES:
+        url = f"{scheme}://{ip}/"
+        try:
+            async with session.get(url, ssl=False) as response:
+                if response.status != 200:
+                    continue
+                page = await response.text(errors="ignore")
+        except (aiohttp.ClientError, asyncio.TimeoutError):
+            continue
 
-    try:
-        async with session.get(url, ssl=False) as response:
-            if response.status != 200:
-                return None
-            page = await response.text(errors="ignore")
-    except (aiohttp.ClientError, asyncio.TimeoutError):
-        return None
+        match = _HTML_TITLE_RE.search(page)
+        if match is None:
+            continue
 
-    match = _HTML_TITLE_RE.search(page)
-    if match is None:
-        return None
-
-    title = html.unescape(match.group(1))
-    title = re.sub(r"\s+", " ", title).strip()
-    title = _TRAILING_IP_RE.sub("", title).strip()
-    if not title or not title_is_printer(title):
-        return None
-    return title
+        title = html.unescape(match.group(1))
+        title = re.sub(r"\s+", " ", title).strip()
+        title = _TRAILING_IP_RE.sub("", title).strip()
+        if not title or not title_is_printer(title):
+            continue
+        return title
+    return None
 
 
 async def get_hp_snapshot(
@@ -300,6 +498,17 @@ async def get_hp_snapshot(
     подставляются в снимок (модели M1214nfh, M1132, P1102, M1536
     не поддерживают XML-эндпоинты LEDM).
 
+    Samsung-совместимые модели (`HP Laser MFP 137fnw`, `135w`, `HP Laser
+    107a`) не отдают LEDM-данные, но имеют JSON-интерфейс Samsung SWS:
+    при отсутствии телеметрии вызывается
+    `connectors.ews_sws.get_sws_snapshot`, и найденные поля (модель,
+    серийный номер, MAC, прошивка, тонер, счётчики страниц, копий и
+    сканирований) подставляются в снимок.
+
+    Все запросы к EWS выполняются сессией с `aiohttp.TCPConnector(ssl=False)`
+    и повторяются по HTTPS (443), если HTTP (80) ответил ошибкой соединения,
+    редиректом или пустой страницей.
+
     Если принтер недоступен (сетевая ошибка, таймаут, ошибка HTTP),
     возвращает {"error": "offline"}. Тот же результат возвращается, когда на
     порту 80 ответила страница известного не-принтера (IP-камера,
@@ -307,16 +516,32 @@ async def get_hp_snapshot(
     телеметрии принтера нет: такие адреса игнорируются при сканировании,
     при этом другие вендоры принтеров не блокируются (`PRINTER_KEYWORDS`).
 
+    Два особых случая не считаются оффлайн-состоянием, чтобы живой аппарат
+    не накапливал `missed_scans` и не уходил в автоархив:
+
+    1. EWS закрыт паролем: эндпоинты ответили `401`/`403`, но заголовки или
+       тело указывают на принтер — возвращается минимальный снимок
+       `ONLINE` со статусом `EWS Locked (401/403)` и `is_supported=False`;
+    2. глубокий сон: EWS не отвечает, но открыт порт прямой печати 9100 —
+       возвращается минимальный снимок `ONLINE` со статусом
+       `Deep Sleep (TCP 9100)`; ранее известные модель и серийный номер
+       сохраняются в базе смарт-слиянием.
+
     Параметр `raise_network_errors` управляет обработкой сетевых сбоев:
     при `True` исходное исключение (`aiohttp.ClientConnectorError`,
     `OSError`, `asyncio.TimeoutError`) пробрасывается вызывающему коду,
     чтобы пакетный опрос мог отличить `NO_ROUTE` от `OFFLINE`; при `False`
     (по умолчанию) сохраняется прежнее поведение с `{"error": "offline"}`.
+    Открытый порт 9100 проверяется до проброса исключения.
     """
     # Библиотека aiohpprinter не управляет сессией: создаём и закрываем сами.
+    # Самоподписанные сертификаты принтеров принимаются (`ssl=False`), иначе
+    # повторные запросы по HTTPS (443) завершались бы ошибкой TLS.
     timeout = aiohttp.ClientTimeout(total=EWS_TIMEOUT)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(
+        timeout=timeout, connector=aiohttp.TCPConnector(ssl=False)
+    ) as session:
         printer = HpPrinter(ip, session)
 
         try:
@@ -324,20 +549,40 @@ async def get_hp_snapshot(
             # и толерантен к отсутствию опциональных данных.
             data = await printer.update()
         except (aiohttp.ClientConnectorError, OSError, asyncio.TimeoutError):
+            # Глубокий сон: EWS отключён, но порт прямой печати 9100 открыт.
+            if await is_jetdirect_open(ip):
+                return minimal_online_snapshot(DEEP_SLEEP_STATUS)
             # Сетевой сбой: пакетному опросу нужно исходное исключение,
             # чтобы отличить отсутствие маршрута (NO_ROUTE) от OFFLINE.
             if raise_network_errors:
                 raise
             return {"error": "offline"}
         except (HpPrinterError, aiohttp.ClientError):
-            # Ошибка разбора/HTTP без сведений о маршруте — считаем offline
+            # Ошибка разбора/HTTP: возможно, это Samsung SWS без LEDM либо
+            # EWS, закрытый паролем (401/403). Обычные недоступные адреса
+            # по-прежнему считаются оффлайн.
+            sws_snapshot = await get_sws_snapshot(session, ip)
+            if sws_snapshot is not None:
+                return sws_snapshot
+            locked_snapshot = await _locked_ews_snapshot(session, ip)
+            if locked_snapshot is not None:
+                return locked_snapshot
             return {"error": "offline"}
 
-        # Если библиотека сообщает, что принтер не в сети — тоже offline.
-        # update() поглощает ошибку обязательного status-эндпоинта, поэтому
-        # при пакетном опросе повторяем запрос статуса, чтобы получить
-        # исходную сетевую ошибку и корректно классифицировать её.
+        # Если библиотека сообщает, что принтер не в сети — пробуем SWS
+        # (Samsung), затем закрытый паролем EWS и глубокий сон. update()
+        # поглощает ошибку обязательного status-эндпоинта, поэтому при
+        # пакетном опросе повторяем запрос статуса, чтобы получить исходную
+        # сетевую ошибку и корректно классифицировать её.
         if not data.online:
+            sws_snapshot = await get_sws_snapshot(session, ip)
+            if sws_snapshot is not None:
+                return sws_snapshot
+            locked_snapshot = await _locked_ews_snapshot(session, ip)
+            if locked_snapshot is not None:
+                return locked_snapshot
+            if await is_jetdirect_open(ip):
+                return minimal_online_snapshot(DEEP_SLEEP_STATUS)
             if raise_network_errors:
                 try:
                     await printer.status()
@@ -348,21 +593,20 @@ async def get_hp_snapshot(
             return {"error": "offline"}
 
         # --- Дополнительные XML-эндпоинты EWS (параллельно) ---
-        config_url = f"http://{ip}/DevMgmt/ProductConfigDyn.xml"
-        usage_url = f"http://{ip}/DevMgmt/ProductUsageDyn.xml"
-        wired_url = f"http://{ip}/IoMgmt/Adapters/Wired1/Profiles/Active"
-
+        # Каждый запрос выполняется по HTTP с повтором по HTTPS (443).
         config_root, usage_root, network_root = await asyncio.gather(
-            _fetch_xml(session, config_url),
-            _fetch_xml(session, usage_url),
-            _fetch_xml(session, wired_url),
+            _fetch_xml_endpoint(session, ip, _CONFIG_PATH),
+            _fetch_xml_endpoint(session, ip, _USAGE_PATH),
+            _fetch_xml_endpoint(
+                session, ip, "/IoMgmt/Adapters/Wired1/Profiles/Active"
+            ),
         )
 
         # Профиль проводного адаптера поддерживают не все модели —
         # тогда сетевые параметры берём из NetAppsDyn.xml.
         if network_root is None:
-            network_root = await _fetch_xml(
-                session, f"http://{ip}/DevMgmt/NetAppsDyn.xml"
+            network_root = await _fetch_xml_endpoint(
+                session, ip, "/DevMgmt/NetAppsDyn.xml"
             )
 
         config_index = _index_texts(config_root)
@@ -613,6 +857,88 @@ async def get_hp_snapshot(
             if "MFP" in model.upper():
                 is_mfp = True
 
+        # --- Samsung SWS (HP Laser MFP 137fnw, 135w, HP Laser 107a) ---
+        # У этих моделей нет LEDM-эндпоинтов: телеметрия добирается из
+        # JSON-интерфейса SWS и подставляется только в пустые поля, поэтому
+        # данные полноценного HP EWS не перезаписываются.
+        if (
+            not model.strip()
+            or serial_number is None
+            or page_count == 0
+            or not toner
+        ):
+            sws = await get_sws_snapshot(session, ip)
+            if sws is not None:
+                sws_model = str(sws.get("model") or "").strip()
+                if not model.strip() and sws_model:
+                    model = sws_model
+
+                sws_status = sws.get("status")
+                if not status and isinstance(sws_status, str):
+                    status = sws_status
+
+                sws_toner = sws.get("toner")
+                if isinstance(sws_toner, dict):
+                    for key, info in sws_toner.items():
+                        toner.setdefault(key, info)
+
+                sws_pages = sws.get("page_count")
+                if page_count == 0 and isinstance(sws_pages, int):
+                    page_count = sws_pages
+
+                sws_details = sws.get("device_info")
+                details = sws_details if isinstance(sws_details, dict) else {}
+
+                sws_serial = details.get("serial_number")
+                if not serial_number and isinstance(sws_serial, str):
+                    serial_number = sws_serial
+
+                sws_mac = details.get("mac_address")
+                if not mac_address and isinstance(sws_mac, str):
+                    mac_address = _normalize_mac(sws_mac)
+
+                sws_firmware = details.get("firmware")
+                if not firmware and isinstance(sws_firmware, str):
+                    firmware = sws_firmware
+
+                sws_hostname = details.get("hostname")
+                if not hostname and isinstance(sws_hostname, str):
+                    hostname = sws_hostname
+
+                sws_usage = sws.get("usage")
+                counters = sws_usage if isinstance(sws_usage, dict) else {}
+                if total_pages is None and isinstance(
+                    counters.get("total_pages"), int
+                ):
+                    total_pages = counters["total_pages"]
+                if copy_pages is None and isinstance(
+                    counters.get("copy_pages"), int
+                ):
+                    copy_pages = counters["copy_pages"]
+                if scan_total is None and isinstance(
+                    counters.get("scan_total"), int
+                ):
+                    scan_total = counters["scan_total"]
+                if scan_flatbed is None and isinstance(
+                    counters.get("scan_flatbed"), int
+                ):
+                    scan_flatbed = counters["scan_flatbed"]
+                if scan_adf is None and isinstance(
+                    counters.get("scan_adf"), int
+                ):
+                    scan_adf = counters["scan_adf"]
+
+                sws_capabilities = sws.get("capabilities")
+                caps = (
+                    sws_capabilities
+                    if isinstance(sws_capabilities, dict)
+                    else {}
+                )
+                if caps.get("is_mfp"):
+                    is_mfp = True
+                if caps.get("has_adf"):
+                    has_adf = True
+
         # IP-камера, видеорегистратор или сетевое оборудование ответили на
         # порту 80 HTML-страницей, но телеметрии принтера нет — адрес
         # считается оффлайн и не сохраняется в базе как принтер.
@@ -665,21 +991,34 @@ async def get_event_log(ip: str) -> list[dict[str, Any]]:
     Если эндпоинт вернул 404, пустой журнал или некорректный XML (старые
     M1214nfh, M1212, M1132 отдают журнал только в HTML), выполняется разбор
     страницы `/SSI/info_eventlog.htm` через
-    `connectors.ews_legacy.get_legacy_event_log`. При сетевой ошибке
-    возвращает пустой список [].
+    `connectors.ews_legacy.get_legacy_event_log`. Запрос выполняется по
+    HTTP, при ошибке соединения или редиректе — по HTTPS (443, `ssl=False`).
+    При сетевой ошибке на обеих схемах возвращает пустой список [].
     """
-    url = f"http://{ip}/DevMgmt/ProductLogsDyn.xml"
     timeout = aiohttp.ClientTimeout(total=EWS_TIMEOUT)
 
     xml_bytes: bytes | None = None
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        try:
-            async with session.get(url) as response:
-                if response.status != 404:
+    answered: bool = False
+    async with aiohttp.ClientSession(
+        timeout=timeout, connector=aiohttp.TCPConnector(ssl=False)
+    ) as session:
+        for scheme in _SCHEMES:
+            url = f"{scheme}://{ip}{_LOGS_PATH}"
+            try:
+                async with session.get(url, ssl=False) as response:
+                    answered = True
+                    if response.status == 404:
+                        continue
                     response.raise_for_status()
                     xml_bytes = await response.read()
-        except (aiohttp.ClientError, asyncio.TimeoutError):
-            return []
+                    break
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                continue
+
+    # Ни одна схема не ответила — сетевой сбой: журнала нет, повторный
+    # разбор HTML старого EWS тоже не даст данных.
+    if not answered:
+        return []
 
     # 404 — журнала LEDM нет, пробуем HTML-страницу старого EWS.
     if xml_bytes is None:

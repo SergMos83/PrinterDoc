@@ -21,7 +21,13 @@ import aiohttp
 from aiohpprinter import HpPrinterError
 
 from config.settings import PRINTER_SCAN_COUNT, PRINTER_START_OCTET
-from connectors.ews_hp import get_event_log, get_hp_snapshot
+from connectors.ews_hp import (
+    DEEP_SLEEP_STATUS,
+    get_event_log,
+    get_hp_snapshot,
+    is_jetdirect_open,
+    minimal_online_snapshot,
+)
 from storage.db import compute_new_errors, get_latest_snapshot
 
 # Коды системных ошибок Windows, означающие отсутствие маршрута до сети:
@@ -458,6 +464,23 @@ def _offline_result(
     )
 
 
+def _deep_sleep_result(target: PrinterTarget) -> PrinterScanResult:
+    """Собрать ONLINE-результат для аппарата в глубоком сне.
+
+    Используется, когда встроенный веб-сервер не отвечает, но открыт порт
+    прямой печати 9100: принтер в сети, поэтому статус — `ONLINE`, а не
+    `OFFLINE`. Снимок минимальный (без телеметрии), ранее известные модель
+    и серийный номер сохраняются в базе смарт-слиянием, `missed_scans`
+    сбрасывается.
+    """
+    return PrinterScanResult(
+        target=target,
+        status="ONLINE",
+        data=minimal_online_snapshot(DEEP_SLEEP_STATUS),
+        error_detail=None,
+    )
+
+
 async def _probe_tcp_route(
     target: PrinterTarget,
 ) -> PrinterScanResult | None:
@@ -469,10 +492,13 @@ async def _probe_tcp_route(
     коду следует выполнить полный опрос через `get_hp_snapshot`.
 
     Таймаут и отказ в соединении (`ConnectionRefusedError`) означают, что
-    узел доступен по сети, но принтер не отвечает: сразу возвращается
-    результат `OFFLINE`, без затрат времени на `aiohpprinter`. Системные
-    ошибки отсутствия маршрута (`winerror` 1231/10051/10065,
-    `ENETUNREACH`, `EHOSTUNREACH`) дают `NO_ROUTE`.
+    узел доступен по сети, но принтер не отвечает на порту 80. Перед
+    возвратом `OFFLINE` выполняется быстрая проверка порта прямой печати
+    9100 (таймаут 1,5 с): открытый порт даёт статус `ONLINE` с состоянием
+    `Deep Sleep (TCP 9100)`, поэтому спящий аппарат не накапливает
+    пропущенные сканирования и не уходит в автоархив. Системные ошибки
+    отсутствия маршрута (`winerror` 1231/10051/10065, `ENETUNREACH`,
+    `EHOSTUNREACH`) дают `NO_ROUTE` без проверки 9100.
     """
     try:
         _, writer = await asyncio.wait_for(
@@ -480,12 +506,16 @@ async def _probe_tcp_route(
             timeout=_TCP_PROBE_TIMEOUT,
         )
     except asyncio.TimeoutError as exc:
+        if await is_jetdirect_open(target.ip):
+            return _deep_sleep_result(target)
         return _offline_result(target, exc, "OFFLINE")
     except OSError as exc:
         # `ConnectionRefusedError` — тоже `OSError`, но маршрут существует.
         status: Literal["OFFLINE", "NO_ROUTE"] = (
             "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
         )
+        if status == "OFFLINE" and await is_jetdirect_open(target.ip):
+            return _deep_sleep_result(target)
         return _offline_result(target, exc, status)
 
     writer.close()

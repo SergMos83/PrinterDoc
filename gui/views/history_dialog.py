@@ -9,10 +9,13 @@
 
 Данные берутся из `storage.db.get_period_analytics`: коды расходных
 материалов `10.xxxx` исключены из аппаратных ошибок и показаны отдельным
-счётчиком. Кнопка «Экспорт в Excel» сохраняет текущую выборку и Top-5 в
-`reports/history_delta_ГГГГ-ММ-ДД_ЧЧ-ММ.xlsx`, после чего открывается
-модальное окно `ExportSuccessDialog` («Открыть файл» / «Открыть папку» /
-«Закрыть»).
+счётчиком, коды `41.03` (несовпадение формата бумаги) не учитываются.
+Метрика «Ошибок / 1 000 стр.» считается для аппаратов с пробегом от 200
+страниц, а рядом с частым кодом выводится русское название узла из
+`HP_ERROR_CATEGORIES`. Кнопка «Экспорт в Excel» сохраняет текущую выборку
+и Top-5 в `reports/history_delta_ГГГГ-ММ-ДД_ЧЧ-ММ.xlsx`, после чего
+открывается модальное окно `ExportSuccessDialog` («Открыть файл» /
+«Открыть папку» / «Закрыть»).
 """
 
 import ipaddress
@@ -66,26 +69,28 @@ _USAGE_COLUMNS: tuple[tuple[str, str, int], ...] = (
 
 # Колонки таблицы Top-5 по аппаратным ошибкам.
 _ERROR_COLUMNS: tuple[tuple[str, str, int], ...] = (
-    ("office", "Офис", 80),
-    ("ip", "IP", 120),
-    ("model", "Модель", 180),
-    ("count", "Ошибок", 80),
-    ("code", "Частый код", 110),
+    ("office", "Офис", 55),
+    ("ip", "IP", 100),
+    ("model", "Модель", 140),
+    ("count", "Ошибок", 65),
+    ("code", "Частый код", 90),
+    ("category", "Категория", 200),
 )
 
 # Колонки основной таблицы полной дельты за период.
 _MAIN_COLUMNS: tuple[tuple[str, str, int], ...] = (
-    ("office", "Офис", 80),
-    ("ip", "IP", 120),
-    ("model", "Модель", 190),
-    ("serial", "S/N", 130),
-    ("start", "Пробег нач.", 100),
-    ("end", "Пробег кон.", 100),
+    ("office", "Офис", 70),
+    ("ip", "IP", 110),
+    ("model", "Модель", 160),
+    ("serial", "S/N", 120),
+    ("start", "Пробег нач.", 90),
+    ("end", "Пробег кон.", 90),
     ("delta", "+Страниц", 90),
     ("hardware", "Ошибки", 85),
     ("consumable", "Расходники", 95),
+    ("density", "Ошибок / 1 000 стр.", 140),
     ("top_code", "Частый код", 110),
-    ("locations", "Локации", 150),
+    ("locations", "Локации", 110),
 )
 
 # Числовые колонки основной таблицы: ключ → поле аппарата.
@@ -95,6 +100,7 @@ _NUMERIC_FIELDS: dict[str, str] = {
     "delta": "page_delta",
     "hardware": "hardware_errors_count",
     "consumable": "consumable_events_count",
+    "density": "errors_per_1k",
 }
 
 # Текстовые колонки основной таблицы: ключ → поле аппарата.
@@ -131,6 +137,21 @@ def _format_delta(value: Any) -> str:
     if delta < 0:
         return f"{delta:,}".replace(",", " ")
     return f"+{delta:,}".replace(",", " ")
+
+
+def _format_density(value: Any) -> str:
+    """Показать плотность аппаратных ошибок на 1 000 страниц.
+
+    Значение приходит из `storage.db.get_period_analytics` и равно `None`,
+    если пробег аппарата за период меньше 200 страниц: в этом случае
+    метрика не показательна, поэтому выводится прочерк. Дробная часть
+    отделяется запятой, как принято в русской локали.
+    """
+    if value is None or isinstance(value, bool):
+        return NO_VALUE
+    if not isinstance(value, (int, float)):
+        return NO_VALUE
+    return f"{float(value):.2f}".replace(".", ",")
 
 
 def _write_header(
@@ -300,7 +321,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             top,
             1,
             "Top-5 аппаратных ошибок",
-            "Коды 10.xxxx (расходники) исключены",
+            "Коды 10.xxxx (расходники) и 41.03 (формат бумаги) исключены",
             _ERROR_COLUMNS,
             theme.STATUS_COLORS["ONLINE"]["text"],
         )
@@ -525,7 +546,12 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             )
 
     def _fill_errors(self, devices: list[dict[str, Any]]) -> None:
-        """Заполнить таблицу Top-5 по аппаратным ошибкам."""
+        """Заполнить таблицу Top-5 по аппаратным ошибкам.
+
+        Рядом с частым кодом выводится русское название узла из
+        `HP_ERROR_CATEGORIES` (`top_hardware_category`); для неизвестных
+        кодов остаётся только сам код.
+        """
         self._clear_tree(self._error_tree)
         for index, device in enumerate(devices):
             tags = ("even",) if index % 2 == 1 else ()
@@ -538,6 +564,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
                     _text(device.get("model")),
                     format_count(device.get("hardware_errors_count")),
                     _text(device.get("top_hardware_code")),
+                    _text(device.get("top_hardware_category")),
                 ),
                 tags=tags,
             )
@@ -625,7 +652,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
 
     @staticmethod
     def _device_values(device: dict[str, Any]) -> tuple[str, ...]:
-        """Собрать значения одиннадцати колонок основной таблицы."""
+        """Собрать значения двенадцати колонок основной таблицы."""
         locations = ", ".join(
             str(item) for item in device.get("location_history") or []
         )
@@ -639,6 +666,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
             _format_delta(device.get("page_delta")),
             format_count(device.get("hardware_errors_count")),
             format_count(device.get("consumable_events_count")),
+            _format_density(device.get("errors_per_1k")),
             _text(device.get("top_hardware_code")),
             locations or NO_VALUE,
         )
@@ -702,9 +730,14 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
                 )
             top.append([])
             top.append(
-                ["Top-5 аппаратных ошибок (коды 10.xxxx исключены)"]
+                [
+                    "Top-5 аппаратных ошибок "
+                    "(коды 10.xxxx и 41.03 исключены)"
+                ]
             )
-            top.append(["Офис", "IP", "Модель", "Ошибок", "Частый код"])
+            top.append(
+                ["Офис", "IP", "Модель", "Ошибок", "Частый код", "Категория"]
+            )
             for device in self._data.get("top_errors") or []:
                 top.append(
                     [
@@ -713,6 +746,7 @@ class HistoryAnalyticsDialog(ctk.CTkToplevel):
                         _text(device.get("model")),
                         format_count(device.get("hardware_errors_count")),
                         _text(device.get("top_hardware_code")),
+                        _text(device.get("top_hardware_category")),
                     ]
                 )
             _style_top_sheet(top)
@@ -729,7 +763,7 @@ def _style_top_sheet(sheet: Worksheet) -> None:
     """Оформить лист Top-5: заголовки секций, шапки и ширины колонок."""
     sections = {
         "Top-5 по пробегу",
-        "Top-5 аппаратных ошибок (коды 10.xxxx исключены)",
+        "Top-5 аппаратных ошибок (коды 10.xxxx и 41.03 исключены)",
     }
     for row in sheet.iter_rows():
         first = row[0]
@@ -747,5 +781,6 @@ def _style_top_sheet(sheet: Worksheet) -> None:
         ("C", 34),
         ("D", 16),
         ("E", 14),
+        ("F", 34),
     ):
         sheet.column_dimensions[letter].width = width

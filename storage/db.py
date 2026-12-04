@@ -29,6 +29,18 @@ MAC-адрес → IP (`sn:` / `mac:` / `ip:`). Если аппарат рань
 `ARCHIVE_MISSED_THRESHOLD` (10) сканирований подряд, скрывается из
 `list_devices`, но возвращается в список сразу после успешного опроса.
 
+Не-принтеры (IP-камеры, видеорегистраторы, сетевое оборудование —
+`NON_PRINTER_KEYWORDS`) удаляются из базы функцией
+`purge_non_printer_devices`, которая вызывается при инициализации файла и
+при каждом чтении списка аппаратов: записи вида «NETSurveillance WEB» не
+остаются ни в таблице, ни в истории.
+
+Аналитика периода (`get_period_analytics`) исключает информационные коды
+`IGNORED_ERROR_PREFIXES` (`10.` — расходники, `41.03` — несовпадение
+формата бумаги) и считает плотность аппаратных ошибок «Ошибок /
+1 000 стр.» (`errors_per_1k`) для аппаратов с пробегом от 200 страниц;
+коды расшифровываются русскими названиями узлов из `HP_ERROR_CATEGORIES`.
+
 Все операции потокобезопасны: записи сериализуются модульной блокировкой,
 каждый вызов открывает короткоживущее соединение. `print()` и `input()`
 не используются — модуль ничего не выводит, результаты возвращаются
@@ -50,7 +62,13 @@ from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from config.settings import ARCHIVE_MISSED_THRESHOLD, DB_FILE_PATH
+from config.settings import (
+    ARCHIVE_MISSED_THRESHOLD,
+    DB_FILE_PATH,
+    HP_ERROR_CATEGORIES,
+    IGNORED_ERROR_PREFIXES,
+    NON_PRINTER_KEYWORDS,
+)
 from config.user_settings import load_user_settings
 
 if TYPE_CHECKING:
@@ -93,6 +111,11 @@ _BLACK_CONSUMABLE_KEYS: tuple[str, ...] = ("black", "k", "blk")
 
 # Префикс информационных кодов расходных материалов (не аппаратные ошибки).
 _CONSUMABLE_CODE_PREFIX: str = "10."
+
+# Минимальный пробег аппарата в периоде (страниц), при котором считается
+# плотность аппаратных ошибок «Ошибок / 1 000 стр.». Для меньших значений
+# метрика не показательна и в окне «История и Дельта» выводится прочерк.
+_DENSITY_MIN_PAGES: int = 200
 
 # SQL создания таблиц и индексов (выполняется при каждом открытии базы).
 _SCHEMA_SQL: tuple[str, ...] = (
@@ -610,6 +633,30 @@ def _import_legacy_snapshots(connection: sqlite3.Connection) -> None:
     connection.execute("DROP TABLE snapshots_legacy")
 
 
+def _supported_flag(
+    previous: sqlite3.Row | None,
+    model: str | None,
+    data: dict[str, Any] | None,
+) -> int:
+    """Определить значение `devices.is_supported` для ONLINE-опроса.
+
+    Если снимок явно сообщает признак поддержки (`is_supported`), он имеет
+    приоритет: `False` приходит от закрытого паролем EWS (`401`/`403`).
+    Для минимальных снимков без модели (глубокий сон, когда открыт только
+    порт 9100) сохраняется прежний признак аппарата — сон не переводит
+    поддерживаемую модель в «требует доработки». В остальных случаях
+    признак вычисляет `evaluate_model_support`.
+    """
+    explicit = (data or {}).get("is_supported")
+    if isinstance(explicit, bool):
+        return 1 if explicit else 0
+    if model is None and previous is not None:
+        stored = _int_or_none(previous["is_supported"])
+        if stored is not None:
+            return stored
+    return 1 if evaluate_model_support(model, data) else 0
+
+
 def _snapshot_payload(data: dict[str, Any] | None) -> dict[str, Any]:
     """Извлечь из снимка состояния поля для `devices` и `snapshots`.
 
@@ -671,6 +718,11 @@ def evaluate_model_support(
     3. модель входит в список известных частично поддержанных
        (`137fnw`, `135w`, `135a`, `107a`), а счётчик страниц отсутствует.
 
+    Если снимок явно сообщает признак поддержки (`is_supported`), он имеет
+    приоритет: `False` возвращается, когда EWS закрыт паролем (401/403) и
+    телеметрия недоступна. Минимальные снимки глубокого сна такого ключа
+    не содержат, поэтому прежний признак аппарата в базе сохраняется.
+
     В остальных случаях модель считается поддержанной и возвращается
     `True`. Результат сохраняется в `devices.is_supported` и выводится в
     колонке «Поддержка» окон базы и сводки Excel.
@@ -680,6 +732,10 @@ def evaluate_model_support(
         return False
 
     data = snapshot or {}
+    explicit = data.get("is_supported")
+    if isinstance(explicit, bool) and not explicit:
+        return False
+
     page_count = _snapshot_page_count(data)
     info = data.get("device_info")
     serial = (
@@ -836,7 +892,8 @@ def _save_online_result(
             )
 
     previous = connection.execute(
-        "SELECT last_office_code FROM devices WHERE device_key = ?",
+        "SELECT last_office_code, is_supported FROM devices "
+        "WHERE device_key = ?",
         (device_key,),
     ).fetchone()
     if previous is not None and office_code is not None:
@@ -865,7 +922,7 @@ def _save_online_result(
             payload["page_count"],
             payload["toner_black"],
             payload["jams_total"],
-            1 if evaluate_model_support(payload["model"], data) else 0,
+            _supported_flag(previous, payload["model"], data),
             now,
             now,
         ),
@@ -925,10 +982,13 @@ def init_db(db_path: Path | None = None) -> None:
     (`load_user_settings().db_path`). Каталог `data/` создаётся
     автоматически; если обнаружена схема Этапа 1.x, история автоматически
     переносится в новые таблицы, а отсутствующие колонки (включая
-    `is_supported`) добавляются миграцией без потери данных.
+    `is_supported`) добавляются миграцией без потери данных. После
+    миграции выполняется очистка не-принтеров
+    (`purge_non_printer_devices`): IP-камеры и видеорегистраторы, попавшие
+    в базу раньше, удаляются вместе с историей.
     """
-    with _LOCK, _session(resolve_db_path(db_path)):
-        pass
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        _purge_non_printer_devices(connection)
 
 
 def save_scan_results(
@@ -1053,6 +1113,43 @@ def is_consumable_event(code: str) -> bool:
     аналитике учитываются отдельно как аппаратные.
     """
     return str(code or "").strip().startswith(_CONSUMABLE_CODE_PREFIX)
+
+
+def is_ignored_error(code: str) -> bool:
+    """Проверить, что код журнала исключается из аппаратных ошибок.
+
+    Исключаются информационные коды расходных материалов (`10.`) и
+    несовпадение формата бумаги (`41.03`) — список `IGNORED_ERROR_PREFIXES`
+    из `config.settings`. Сравнение идёт по началу кода без учёта регистра,
+    поэтому `41.0300` тоже не считается аппаратной ошибкой.
+    """
+    text = str(code or "").strip().upper()
+    if not text:
+        return False
+    return any(
+        text.startswith(prefix.upper()) for prefix in IGNORED_ERROR_PREFIXES
+    )
+
+
+def error_category(code: str | None) -> str | None:
+    """Вернуть русское название узла по коду аппаратной ошибки HP.
+
+    Названия берутся из `HP_ERROR_CATEGORIES` (`config.settings`): подходит
+    самый длинный префикс кода (`13.B2` важнее `13.`), регистр не
+    учитывается. Для неизвестных кодов (например, `49.xxxx`) возвращается
+    `None`, и в отчёте остаётся только сам код.
+    """
+    text = str(code or "").strip().upper()
+    if not text:
+        return None
+
+    matched: str | None = None
+    for prefix in HP_ERROR_CATEGORIES:
+        if not text.startswith(prefix.upper()):
+            continue
+        if matched is None or len(prefix) > len(matched):
+            matched = prefix
+    return HP_ERROR_CATEGORIES[matched] if matched is not None else None
 
 
 def _parse_period_date(value: str, field: str) -> datetime:
@@ -1238,12 +1335,19 @@ def get_period_analytics(
        (сравниваются два последних снимка каждого аппарата).
 
     Коды `10.xxxx` (расходные материалы) не считаются аппаратными
-    ошибками и вынесены в отдельный счётчик (`is_consumable_event`).
+    ошибками и вынесены в отдельный счётчик (`is_consumable_event`), а
+    префиксы `IGNORED_ERROR_PREFIXES` (`41.03` — несовпадение формата
+    бумаги) исключаются полностью (`is_ignored_error`). Для каждого
+    аппарата дополнительно считается плотность аппаратных ошибок
+    `errors_per_1k` — «Ошибок / 1 000 стр.», — но только при пробеге за
+    период от 200 страниц (`_DENSITY_MIN_PAGES`), иначе значение `None`.
+    Самый частый код расшифровывается русским названием узла из
+    `HP_ERROR_CATEGORIES` (`top_hardware_category`, функция `error_category`).
 
     Возвращает словарь с ключами `devices` (полная статистика по каждому
     аппарату), `top_usage` (до пяти аппаратов с наибольшим приростом
     страниц) и `top_errors` (до пяти аппаратов с наибольшим числом
-    аппаратных ошибок, без кодов `10.xxxx`).
+    аппаратных ошибок, без кодов `10.xxxx` и `41.03`).
     """
     lower, upper, previous_only = _resolve_period_bounds(
         days, date_from, date_to
@@ -1312,13 +1416,25 @@ def get_period_analytics(
                 locations.setdefault(snapshot_office, None)
         for event in device_events:
             code = _text_or_none(event["event_code"]) or ""
-            if is_consumable_event(code):
-                consumable_events_count += 1
-            else:
-                hardware_codes.append(code)
             event_office = _text_or_none(event["office_code"])
             if event_office is not None:
                 locations.setdefault(event_office, None)
+            if is_consumable_event(code):
+                consumable_events_count += 1
+            elif is_ignored_error(code):
+                # 41.03 — несовпадение формата бумаги: это не аппаратная
+                # ошибка и не расходный материал, в статистике не участвует.
+                continue
+            else:
+                hardware_codes.append(code)
+
+        hardware_errors_count = len(hardware_codes)
+        top_hardware_code = _top_hardware_code(hardware_codes)
+        errors_per_1k: float | None = None
+        if page_delta is not None and page_delta >= _DENSITY_MIN_PAGES:
+            errors_per_1k = round(
+                (hardware_errors_count / page_delta) * 1000, 2
+            )
 
         devices.append(
             {
@@ -1330,9 +1446,11 @@ def get_period_analytics(
                 "start_pages": start_pages,
                 "end_pages": end_pages,
                 "page_delta": page_delta,
-                "hardware_errors_count": len(hardware_codes),
+                "hardware_errors_count": hardware_errors_count,
                 "consumable_events_count": consumable_events_count,
-                "top_hardware_code": _top_hardware_code(hardware_codes),
+                "errors_per_1k": errors_per_1k,
+                "top_hardware_code": top_hardware_code,
+                "top_hardware_category": error_category(top_hardware_code),
                 "location_history": list(locations),
             }
         )
@@ -1393,6 +1511,10 @@ def list_devices(
     query += " ORDER BY last_office_code, last_ip"
 
     with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        # Не-принтеры (IP-камеры, видеорегистраторы, сетевое оборудование)
+        # удаляются при каждом чтении списка, поэтому «мусорные» записи,
+        # попавшие в базу на предыдущих этапах, не показываются в окне.
+        _purge_non_printer_devices(connection)
         rows = connection.execute(query).fetchall()
         deltas = _page_deltas(connection)
 
@@ -1407,6 +1529,63 @@ def list_devices(
         device["notes"] = str(device.get("notes") or "")
         devices.append(device)
     return devices
+
+
+def _is_non_printer_model(model: str | None) -> bool:
+    """Проверить, что модель принадлежит не-принтеру (камера, регистратор).
+
+    Используется общий список `NON_PRINTER_KEYWORDS` из `config.settings`,
+    поэтому новые категории сетевого оборудования добавляются в одном
+    месте и сразу действуют и в коннекторах, и при очистке базы.
+    """
+    text = str(model or "").casefold()
+    return any(keyword in text for keyword in NON_PRINTER_KEYWORDS)
+
+
+def _purge_non_printer_devices(connection: sqlite3.Connection) -> int:
+    """Удалить из открытой базы устройства, опознанные как не-принтеры.
+
+    Удаляются строка `devices`, история `snapshots` и журнал
+    `device_events`; возвращается число удалённых аппаратов. Фильтр
+    применяется к текущей модели аппарата (`devices.model`), поэтому
+    записи вида «NETSurveillance WEB», попавшие в базу на предыдущих
+    этапах, исчезают из окна «База принтеров», сводок и аналитики.
+    """
+    rows = connection.execute(
+        "SELECT device_key, model FROM devices WHERE model IS NOT NULL"
+    ).fetchall()
+    keys = [
+        str(row["device_key"])
+        for row in rows
+        if _is_non_printer_model(row["model"])
+    ]
+    if not keys:
+        return 0
+
+    for device_key in keys:
+        connection.execute(
+            "DELETE FROM snapshots WHERE device_key = ?", (device_key,)
+        )
+        connection.execute(
+            "DELETE FROM device_events WHERE device_key = ?", (device_key,)
+        )
+        connection.execute(
+            "DELETE FROM devices WHERE device_key = ?", (device_key,)
+        )
+    return len(keys)
+
+
+def purge_non_printer_devices(db_path: Path | None = None) -> int:
+    """Удалить не-принтеры из базы принтеров и вернуть их количество.
+
+    Очистка выполняется при инициализации файла (`init_db`) и при каждом
+    чтении списка аппаратов (`list_devices`), поэтому IP-камеры,
+    видеорегистраторы и сетевое оборудование не остаются в базе даже если
+    попали туда раньше. Путь к базе берётся из аргумента либо из
+    пользовательских настроек (`load_user_settings().db_path`).
+    """
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        return _purge_non_printer_devices(connection)
 
 
 def update_device_notes(
