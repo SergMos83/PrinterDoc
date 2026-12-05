@@ -37,9 +37,12 @@ borderless-полями `CTkEntry` в режиме `readonly`: их можно �
 и сниппет с кнопкой «Открыть PDF». Пока флажок «Искать по всем мануалам»
 снят (по умолчанию), выдача ограничена мануалом самой модели: PDF чужого
 аппарата (например, CP4025) не засоряет результаты для `M521dn`. PDF
-открывается ссылкой `file:///...#page=N` через `webbrowser.open`, поэтому
-Microsoft Edge и Chrome сразу переходят на нужную страницу даже при
-установленном Adobe Reader; `os.startfile` остаётся резервным способом.
+открывается тем обработчиком `.pdf`, который выбран пользователем в
+Windows: программа определяется через `winreg` (`UserChoice` → `ProgId` →
+`HKCR\\<ProgId>\\shell\\open\\command`, с откатом на `HKCR\\.pdf`), поэтому
+Adobe Acrobat/Reader получает `/A page=N`, SumatraPDF — `-page N`, а
+Chromium/Mozilla браузер — ссылку `file:///...#page=N`; для неизвестной
+программы и при любой ошибке используется `os.startfile`.
 Кнопка **«Скопировать промпт для ИИ»** собирает инженерный промпт
 (`build_ai_diagnostic_prompt`) с паспортом, износом печки, кодом ошибки и
 найденными выдержками и кладёт его в буфер обмена. Кнопка **«Снять
@@ -52,6 +55,8 @@ from __future__ import annotations
 import asyncio
 import html
 import os
+import re
+import shlex
 import sqlite3
 import subprocess
 import webbrowser
@@ -222,6 +227,161 @@ def _format_timestamp(value: Any) -> str:
     if text == NO_VALUE:
         return NO_VALUE
     return text.replace("T", " ")[:16]
+
+
+# Ветка реестра Windows с фактическим обработчиком `.pdf`: Windows 10/11
+# хранит выбор пользователя в HKCU, а не в системной ассоциации HKCR.
+_PDF_USER_CHOICE_KEY: str = (
+    r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts"
+    r"\.pdf\UserChoice"
+)
+
+# Исполняемые файлы Adobe Acrobat/Reader: страница передаётся ключом `/A`.
+_ADOBE_EXECUTABLES: frozenset[str] = frozenset({"acrobat.exe", "acrord32.exe"})
+
+# SumatraPDF открывает страницу параметром `-page N`.
+_SUMATRA_EXECUTABLE: str = "sumatrapdf.exe"
+
+# Chromium- и Mozilla-браузеры понимают ссылку `file:///...#page=N`.
+_BROWSER_EXECUTABLES: frozenset[str] = frozenset(
+    {
+        "msedge.exe",
+        "chrome.exe",
+        "browser.exe",
+        "firefox.exe",
+        "opera.exe",
+        "brave.exe",
+    }
+)
+
+
+def _registry_pdf_command() -> str | None:
+    """Вернуть команду открытия `.pdf` из реестра Windows.
+
+    Сначала читается выбор пользователя
+    (`HKCU\\...\\FileExts\\.pdf\\UserChoice` → `ProgId`), затем команда
+    `HKCR\\<ProgId>\\shell\\open\\command`. Если выбор пользователя
+    отсутствует или повреждён, используется системная ассоциация —
+    `HKCR\\.pdf`. Любая ошибка чтения реестра, отсутствие `winreg` вне
+    Windows или пустое значение возвращают `None`: вызывающий код
+    открывает файл через `os.startfile`.
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+    except ImportError:
+        return None
+
+    prog_ids: list[str] = []
+    for root, key_path, value_name in (
+        (winreg.HKEY_CURRENT_USER, _PDF_USER_CHOICE_KEY, "ProgId"),
+        (winreg.HKEY_CLASSES_ROOT, ".pdf", ""),
+    ):
+        try:
+            with winreg.OpenKey(root, key_path) as key:
+                value, _value_type = winreg.QueryValueEx(key, value_name)
+        except OSError:
+            continue
+        if isinstance(value, str) and value.strip():
+            prog_ids.append(value.strip())
+
+    for prog_id in prog_ids:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CLASSES_ROOT,
+                f"{prog_id}\\shell\\open\\command",
+            ) as key:
+                command, _value_type = winreg.QueryValueEx(key, "")
+        except OSError:
+            continue
+        if isinstance(command, str) and command.strip():
+            return command.strip()
+    return None
+
+
+def _command_executable(command: str) -> str | None:
+    """Извлечь путь к исполняемому файлу из команды ассоциации реестра.
+
+    Команда выглядит как `"C:\\Program Files\\...\\AcroRd32.exe" /n "%1"`
+    или `C:\\...\\msedge.exe --single-argument %1`. Сначала ищется полный
+    путь с буквой диска — регулярное выражение не разрезает путь с
+    пробелами, как `shlex`; затем первый токен в кавычках и, наконец,
+    `shlex.split` в Windows-режиме (`posix=False` сохраняет обратные
+    слэши) для команд вида `viewer.exe "%1"`.
+    """
+    text = command.strip()
+    if not text:
+        return None
+
+    match = re.search(
+        r'([A-Za-z]:\\[^"]+\.(?:exe|com|bat|cmd))', text, re.IGNORECASE
+    )
+    if match:
+        return match.group(1).strip()
+    match = re.search(r'^\s*"([^"]+)"', text)
+    if match:
+        return match.group(1).strip()
+
+    try:
+        parts = shlex.split(text, posix=False)
+    except ValueError:
+        parts = []
+    for part in parts:
+        candidate = part.strip().strip('"').strip()
+        if candidate.lower().endswith((".exe", ".com", ".bat", ".cmd")):
+            return candidate
+    return None
+
+
+def _open_pdf_at_page(path: Path, page: int) -> tuple[bool, str]:
+    """Открыть PDF на нужной странице обработчиком `.pdf` по умолчанию.
+
+    Программа определяется по команде из реестра (`_registry_pdf_command`):
+    Adobe Acrobat/Reader получает `/A page=N`, SumatraPDF — `-page N`,
+    Chromium/Mozilla браузер — ссылку `file:///...#page=N`. Для остальных
+    программ и при любой ошибке запуска файл открывается через
+    `os.startfile`, поэтому кнопка работает и с неизвестным
+    просмотрщиком. Возвращает `(успех, текст состояния для карточки)`.
+    """
+    command = _registry_pdf_command()
+    executable = _command_executable(command) if command else None
+    if executable:
+        name = Path(executable).name.strip().lower()
+        try:
+            if name in _ADOBE_EXECUTABLES:
+                subprocess.Popen(
+                    [executable, "/A", f"page={page}", str(path)]
+                )
+                return True, (
+                    f"Открыт мануал: {path.name}, стр. {page} "
+                    "(Adobe Acrobat)"
+                )
+            if name == _SUMATRA_EXECUTABLE:
+                subprocess.Popen([executable, "-page", str(page), str(path)])
+                return True, (
+                    f"Открыт мануал: {path.name}, стр. {page} (SumatraPDF)"
+                )
+            if name in _BROWSER_EXECUTABLES:
+                subprocess.Popen(
+                    [executable, f"{path.resolve().as_uri()}#page={page}"]
+                )
+                return True, (
+                    f"Открыт мануал: {path.name}, стр. {page} "
+                    f"({Path(executable).name})"
+                )
+        except (OSError, ValueError):
+            # Ошибка запуска обработчика — ниже используется os.startfile.
+            pass
+
+    starter = getattr(os, "startfile", None)
+    if starter is None:
+        return False, "Не удалось открыть PDF: открытие файлов недоступно"
+    try:
+        starter(str(path))
+    except OSError as exc:
+        return False, f"Не удалось открыть PDF: {exc}"
+    return True, f"Открыт мануал: {path.name} (ассоциация Windows)"
 
 
 class PrinterCardDialog(ctk.CTkToplevel):
@@ -942,16 +1102,17 @@ class PrinterCardDialog(ctk.CTkToplevel):
             )
 
     def _open_pdf(self, file_name: str, page_num: int) -> None:
-        """Открыть PDF-мануал на найденной странице в браузере.
+        """Открыть PDF-мануал на найденной странице обработчиком Windows.
 
-        Основной способ — ссылка `file:///...#page=N` через
-        `webbrowser.open`: Microsoft Edge и Chrome переходят на нужную
-        страницу PDF независимо от того, что ассоциацией PDF в Windows
-        назначен Adobe Reader. Если браузер не открылся
-        (`webbrowser.open` вернул `False` или выбросил ошибку), файл
-        открывается ассоциацией Windows (`os.startfile`) — без перехода
-        на страницу. Папка мануалов берётся из настроек
-        (`manuals_dir`), поэтому работает и для сетевой библиотеки.
+        Обработчик `.pdf` определяется по реестру
+        (`_registry_pdf_command`): `UserChoice` → `ProgId` →
+        `HKCR\\<ProgId>\\shell\\open\\command` с откатом на `HKCR\\.pdf`.
+        Adobe Acrobat/Reader открывается с `/A page=N`, SumatraPDF — с
+        `-page N`, Chromium/Mozilla браузер — ссылкой
+        `file:///...#page=N`; неизвестная программа или ошибка запуска
+        открывают файл через `os.startfile`. Папка мануалов берётся из
+        настроек (`manuals_dir`), поэтому работает и для сетевой
+        библиотеки.
         """
         path = Path(load_user_settings().manuals_dir) / str(file_name)
         if not path.is_file():
@@ -961,29 +1122,8 @@ class PrinterCardDialog(ctk.CTkToplevel):
             return
 
         page = max(int(page_num), 1)
-        uri = f"{path.resolve().as_uri()}#page={page}"
-        try:
-            opened = bool(webbrowser.open(uri))
-        except (OSError, webbrowser.Error):
-            opened = False
-        if opened:
-            self._set_kb_status(f"Открыт мануал: {path.name}, стр. {page}")
-            return
-
-        starter = getattr(os, "startfile", None)
-        if starter is None:
-            self._set_kb_status(
-                "Не удалось открыть PDF: браузер недоступен", error=True
-            )
-            return
-        try:
-            starter(str(path))
-        except OSError as exc:
-            self._set_kb_status(
-                f"Не удалось открыть PDF: {exc}", error=True
-            )
-            return
-        self._set_kb_status(f"Открыт мануал: {path.name}")
+        opened, message = _open_pdf_at_page(path, page)
+        self._set_kb_status(message, error=not opened)
 
     def _copy_ai_prompt(self) -> None:
         """Собрать промпт для внешней LLM и скопировать его в буфер.

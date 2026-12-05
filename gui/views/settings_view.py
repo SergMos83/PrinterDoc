@@ -6,8 +6,10 @@
 * переключатель темы **«Светлая» / «Тёмная»** — значение сразу
   сохраняется в `data/user_settings.json` и применяется к интерфейсу и
   таблицам `ttk.Treeview` без перезапуска;
-* отображение пути к базе SQLite, каталога отчётов и файла реестра
-  офисов;
+* пути к базе SQLite, каталогу отчётов и файлу реестра офисов с
+  кнопками «Обзор...» (`asksaveasfilename` для базы, `askdirectory` для
+  отчётов, `askopenfilename` для CSV/Excel); выбранные значения
+  сохраняются кнопкой «Сохранить настройки»;
 * кнопка **«Настройка сетей и реестра»**, открывающая модальное окно
   `NetworkRegistryDialog` (форма локации, таблица `offices.csv`, импорт и
   экспорт Excel, шаблон); после правок реестр перечитывается, и
@@ -197,14 +199,31 @@ class SettingsView(ctk.CTkFrame):
         )
 
     def _build_paths_card(self) -> None:
-        """Создать карточку с путями к базе, отчётам и реестру офисов."""
+        """Создать карточку с путями к базе, отчётам и реестру офисов.
+
+        Кнопки «Обзор...» оформлены так же, как в блоке «База Service
+        Manuals»: база принтеров выбирается `asksaveasfilename` с
+        расширением `.db` и без подтверждения перезаписи (можно указать
+        и будущий файл), каталог отчётов — `askdirectory`, реестр офисов
+        — `askopenfilename` с фильтром CSV/Excel. Поля остаются
+        `readonly`: путь меняется только через диалог, а сохраняется
+        кнопкой «Сохранить настройки».
+        """
         card = self._card(1, "Данные приложения")
         rows = (
-            ("База принтеров (SQLite):", "db_path"),
-            ("Каталог отчётов и сводок:", "reports_dir"),
-            ("Реестр офисов (CSV):", "offices_file"),
+            ("База принтеров (SQLite):", "db_path", self._browse_db_path),
+            (
+                "Каталог отчётов и сводок:",
+                "reports_dir",
+                self._browse_reports_dir,
+            ),
+            (
+                "Реестр офисов (CSV):",
+                "offices_file",
+                self._browse_offices_file,
+            ),
         )
-        for index, (title, key) in enumerate(rows, start=1):
+        for index, (title, key, browse) in enumerate(rows, start=1):
             ctk.CTkLabel(
                 card,
                 text=title,
@@ -225,6 +244,16 @@ class SettingsView(ctk.CTkFrame):
             )
             entry.grid(row=index, column=1, sticky="ew", pady=3)
             entry.configure(state="readonly")
+            ctk.CTkButton(
+                card,
+                text="Обзор...",
+                width=110,
+                height=_ENTRY_HEIGHT,
+                fg_color=theme.SURFACE_ALT,
+                hover_color=theme.BORDER,
+                text_color=theme.TEXT_PRIMARY,
+                command=browse,
+            ).grid(row=index, column=2, sticky="e", padx=(6, 14), pady=3)
 
         actions = ctk.CTkFrame(card, fg_color="transparent")
         actions.grid(
@@ -519,6 +548,61 @@ class SettingsView(ctk.CTkFrame):
         variable = self._vars.get(key)
         return variable.get().strip() if variable is not None else ""
 
+    def _browse_db_path(self) -> None:
+        """Выбрать файл базы принтеров (SQLite) или путь нового файла.
+
+        `asksaveasfilename` с `defaultextension=".db"` и
+        `confirmoverwrite=False` позволяет указать как существующую базу,
+        так и файл, который создаст `storage.db.init_db` после сохранения
+        настроек, — без лишнего вопроса о перезаписи.
+        """
+        current = Path(self._var_text("db_path") or self._settings.db_path)
+        chosen = filedialog.asksaveasfilename(
+            parent=self,
+            title="База принтеров (SQLite)",
+            initialdir=str(current.parent),
+            initialfile=current.name,
+            defaultextension=".db",
+            confirmoverwrite=False,
+            filetypes=(("SQLite", "*.db"), ("Все файлы", "*.*")),
+        )
+        if chosen:
+            self._vars["db_path"].set(chosen)
+            self._set_status(f"Выбрана база принтеров: {chosen}")
+
+    def _browse_reports_dir(self) -> None:
+        """Выбрать каталог отчётов и сводок (в том числе на сетевом диске)."""
+        current = Path(
+            self._var_text("reports_dir") or self._settings.reports_dir
+        )
+        chosen = filedialog.askdirectory(
+            parent=self,
+            title="Каталог отчётов и сводок",
+            initialdir=str(current),
+        )
+        if chosen:
+            self._vars["reports_dir"].set(chosen)
+            self._set_status(f"Выбран каталог отчётов: {chosen}")
+
+    def _browse_offices_file(self) -> None:
+        """Выбрать файл реестра офисов (CSV или Excel)."""
+        current = Path(
+            self._var_text("offices_file") or self._settings.offices_file
+        )
+        chosen = filedialog.askopenfilename(
+            parent=self,
+            title="Реестр офисов (CSV)",
+            initialdir=str(current.parent),
+            filetypes=(
+                ("CSV / Excel", "*.csv *.xlsx"),
+                ("CSV", "*.csv"),
+                ("Все файлы", "*.*"),
+            ),
+        )
+        if chosen:
+            self._vars["offices_file"].set(chosen)
+            self._set_status(f"Выбран реестр офисов: {chosen}")
+
     def _manuals_paths(self) -> tuple[Path, Path]:
         """Вернуть папку мануалов и файл индекса из полей карточки.
 
@@ -765,10 +849,12 @@ class SettingsView(ctk.CTkFrame):
         """Прочитать поля страницы и вернуть проверенные настройки.
 
         Проверяется неотрицательность паузы, порядок «минимум ≤ максимум»,
-        положительный таймаут проверки адреса и то, что путь папки
-        мануалов указывает на каталог, а путь индекса — на файл. При
-        нарушении выбрасывается `ValueError` с русским текстом для
-        `messagebox`.
+        положительный таймаут проверки адреса и типы путей: база и реестр
+        офисов не могут указывать на папку, каталог отчётов и папка
+        мануалов — на файл, путь индекса мануалов — на папку. Пути,
+        выбранные кнопками «Обзор...», попадают в возвращаемые настройки
+        и сохраняются в `data/user_settings.json`. При нарушении
+        выбрасывается `ValueError` с русским текстом для `messagebox`.
         """
         delay_min = _parse_float(
             self._vars["gentle_delay_min"].get(), "Пауза, минимум"
@@ -795,8 +881,21 @@ class SettingsView(ctk.CTkFrame):
         manuals_db_path = (
             self._var_text("manuals_db_path") or self._settings.manuals_db_path
         )
+        db_path = self._var_text("db_path") or self._settings.db_path
+        reports_dir = (
+            self._var_text("reports_dir") or self._settings.reports_dir
+        )
+        offices_file = (
+            self._var_text("offices_file") or self._settings.offices_file
+        )
         # Сетевой путь может быть недоступен — проверяются только те пути,
         # которые существуют локально: папка не должна быть файлом и наоборот.
+        if Path(db_path).is_dir():
+            raise ValueError("Путь базы принтеров указывает на папку")
+        if Path(reports_dir).is_file():
+            raise ValueError("Путь каталога отчётов указывает на файл")
+        if Path(offices_file).is_dir():
+            raise ValueError("Путь реестра офисов указывает на папку")
         if Path(manuals_dir).is_file():
             raise ValueError("Путь папки мануалов указывает на файл")
         if Path(manuals_db_path).is_dir():
@@ -804,6 +903,9 @@ class SettingsView(ctk.CTkFrame):
 
         return replace(
             self._settings,
+            db_path=db_path,
+            reports_dir=reports_dir,
+            offices_file=offices_file,
             manuals_dir=manuals_dir,
             manuals_db_path=manuals_db_path,
             gentle_delay_min=delay_min,
