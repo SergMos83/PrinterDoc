@@ -330,6 +330,12 @@ async def collect_fleet_gently(
     парсера, исключение колбэка) журналируется и не прерывает сбор
     остальных филиалов парка. `asyncio.CancelledError` пробрасывается
     дальше, поэтому отмена задачи работает как раньше.
+
+    Результаты офиса добавляются в возвращаемый список сразу после
+    `check_targets_batch`, до сохранения в SQLite, поэтому временная
+    блокировка файла базы (SMB-ресурс, антивирус) не лишает сводку Excel
+    уже собранных аппаратов — исключение `save_scan_results` фиксируется
+    в журнале, а данные остаются в списке.
     """
     if concurrency < 1:
         raise ValueError("Одновременность опроса должна быть не меньше 1")
@@ -363,6 +369,11 @@ async def collect_fleet_gently(
                 include_events=True,
                 check_db_delta=False,
             )
+            # Результаты офиса попадают в возвращаемый список сразу после
+            # опроса, до сохранения в SQLite: сбой файла базы (например,
+            # временная блокировка на SMB-ресурсе) не должен отнимать уже
+            # собранные данные у сводки Excel.
+            results.extend(office_results)
             events_by_ip = {
                 result.target.ip: result.events
                 for result in office_results
@@ -374,7 +385,6 @@ async def collect_fleet_gently(
                 events_by_ip,
                 db_path,
             )
-            results.extend(office_results)
         except Exception as exc:  # noqa: BLE001 - один офис не должен ронять сбор
             # Сбой локации (сеть, база, парсер) фиксируется в журнале, а
             # сбор продолжается со следующего филиала парка.

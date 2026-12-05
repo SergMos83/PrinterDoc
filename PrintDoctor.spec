@@ -29,7 +29,15 @@ datas: list[tuple[str, str]] = [
 datas += collect_data_files("customtkinter")
 
 # Каталоги изменяемых данных пользователя, которые не входят в дистрибутив.
+# Исключаются только пути первого уровня от корня проекта, поэтому
+# вложенные ресурсы (`assets/...`, `config/...`) остаются в сборке.
 _USER_DATA_ROOTS: tuple[str, ...] = ("data", "reports")
+
+# Префиксы путей первого уровня (`data/`, `reports/`) для проверки вложенных
+# файлов этих каталогов.
+_USER_DATA_PREFIXES: tuple[str, ...] = tuple(
+    f"{root}/" for root in _USER_DATA_ROOTS
+)
 
 
 def _is_user_data(source: str) -> bool:
@@ -38,15 +46,19 @@ def _is_user_data(source: str) -> bool:
     `source` — абсолютный путь из `datas`; сравнивается путь относительно
     корня проекта, поэтому пакеты из `site-packages`
     (`collect_data_files('customtkinter')`) никогда не отбрасываются.
+    Исключаются только `data` и `reports` в корне проекта и их содержимое:
+    вложенные каталоги ресурсов (`assets/...`, `config/...`) при любом
+    совпадении имён не фильтруются.
     """
     try:
         relative = Path(source).resolve().relative_to(PROJECT_ROOT).as_posix()
     except ValueError:
         return False
-    lowered = relative.lower()
-    return any(
-        lowered == root or lowered.startswith(f"{root}/")
-        for root in _USER_DATA_ROOTS
+    lowered = relative.lower().strip("/")
+    if not lowered:
+        return False
+    return lowered in _USER_DATA_ROOTS or lowered.startswith(
+        _USER_DATA_PREFIXES
     )
 
 
