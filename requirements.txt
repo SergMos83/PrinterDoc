@@ -18,3 +18,7 @@ customtkinter==6.0.0
 
 # Генерация PNG-иконок панели навигации (Этап 2.8): scripts/build_icons.py.
 pillow>=10.0
+
+# Постраничное чтение PDF-сервис-мануалов (Этап 3.0):
+# storage/manuals_db.py индексирует папку manuals/ в SQLite FTS5.
+pypdf>=5.0

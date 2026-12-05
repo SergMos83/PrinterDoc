@@ -2,6 +2,10 @@
 
 Краткая история этапов (только последние 12 записей, новые — сверху).
 
+## [Stage 3.0 backend] - 2026-12-05
+- Неизвестные устройства: добавлен SNMPv1/v2c-фоллбэк — `connectors/net_scan.py` (`query_snmp_values`, `get_snmp_printer_identity`, OID `hrDeviceDescr` / `sysDescr` / `prtMarkerLifeCount` / `prtGeneralSerialNumber`), а `connectors/ews_hp.py` через `_fill_from_snmp` заполняет модель, общий пробег и серийный номер в снимке вместо «Неизвестная модель», в том числе при закрытом паролем EWS `401/403`; хелперы `collect_raw_fingerprint` / `save_raw_fingerprint` пишут `reports/fingerprint_<ip>.txt` со статусами и заголовками HTTP/HTTPS по EWS/LEDM/SWS-путям, фрагментами HTML/JSON, состоянием портов 80/443/9100 и ответами SNMP OID.
+- База знаний: новый `storage/manuals_db.py` индексирует PDF из `APP_DIR / "manuals"` постранично через `pypdf` в SQLite FTS5 (`manual_pages`: `file_name`, `detected_models`, `page_num`, `content`, режим `DELETE` на SMB), теги моделей с первых 5 страниц (`M521`, `M1536`, `137fnw`, `M1214`), инкрементальное переиндексирование с удалением пропавших файлов, `search_manuals` с приоритетом мануалов своей модели, `get_manuals_stats` и `build_ai_diagnostic_prompt` (модель, пробег, износ печки, код и частота ошибки, выдержки мануалов, пошаговый план проверки и P/N для 220 V); `MANUALS_DIR` / `MANUALS_DB_PATH` в `config/settings.py`, `pypdf` в `requirements.txt` и `hiddenimports` `PrintDoctor.spec`, папка `manuals/` исключена из сборки и добавлена в `.gitignore`.
+
 ## [v1.0.0: PrintDoctor portable release build] - 2026-12-05
 - Портативная сборка `--onedir` для Windows: `PrintDoctor.spec` собирает `gui/app.py` в `dist/PrintDoctor/PrintDoctor.exe` (`console=False`, `name="PrintDoctor"`, иконка `assets/icons/app_icon.ico`), включает read-only ресурсы `assets/` и seed `config/default_model_specs.json`, данные `collect_data_files('customtkinter')` и скрытые импорты `defusedxml`, `openpyxl`, `PIL`, `aiohttp`, `pysnmp`; `data/printdoctor.db`, `data/user_settings.json`, `data/offices.csv` и `reports/*` в `_internal/` не попадают, поэтому база, настройки и отчёты создаются рядом с `.exe`.
 - Брендинг PrintDoctor: бейдж «Stage 2.8» убран из заголовка боковой панели (заголовок, кнопки навигации и «Журнал событий» перестроены без пустой строки), имя продукта и версия вынесены в `APP_NAME` / `APP_VERSION` (`config/settings.py`) и используются в заголовке окна, `messagebox` и шаблоне реестра офисов, внизу страницы «Настройки» добавлена строка `PrintDoctor • Версия 1.0.0`; `build/` и `dist/` добавлены в `.gitignore`.
@@ -52,5 +56,3 @@
 - Добавлен полный опрос подсети офиса `.1–.254`: флаг CLI `--deep` и флажок «Полная подсеть (1–254)» в GUI, одновременность 5 и автоснятие флажка после скана.
 - В обычный опрос офиса автоматически добавляются известные IP из базы (`get_known_ips_for_office`), поэтому DHCP-принтеры `.80`, `.81`, `.151` перепроверяются вместе с `.50–.5x`.
 
-## [Stage 2.3] - 2026-12-04
-- Добавлены пользовательские настройки (`data/user_settings.json`), SMB-безопасный режим SQLite и пометка неподдерживаемых моделей в БД, GUI и Excel.

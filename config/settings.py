@@ -102,6 +102,17 @@ OFFICES_FILE_PATH: Path = APP_DIR / "data" / "offices.csv"
 # Путь к файлу базы данных парка принтеров (SQLite) по умолчанию
 DB_FILE_PATH: Path = APP_DIR / "data" / "printdoctor.db"
 
+# Каталог PDF-сервис-мануалов (Этап 3.0). Папка лежит рядом с `.exe`
+# (`APP_DIR / "manuals"`), пополняется инженером вручную и в дистрибутив
+# PyInstaller не включается: `PrintDoctor.spec` исключает её как данные
+# пользователя, поэтому мануалы не попадают в `_internal/`.
+MANUALS_DIR: Path = APP_DIR / "manuals"
+
+# Путь к полнотекстовому индексу сервис-мануалов (SQLite FTS5).
+# Файл создаётся автоматически при первом индексировании папки `manuals/`
+# (`storage.manuals_db.index_manuals_dir`).
+MANUALS_DB_PATH: Path = APP_DIR / "data" / "manuals.db"
+
 # Каталог текстовых отчётов диагностики по умолчанию
 REPORTS_DIR: Path = APP_DIR / "reports"
 

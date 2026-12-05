@@ -13,6 +13,10 @@ reports/
 data/manuals/*.pdf
 !data/manuals/README.md
 
+# --- Папка сервис-мануалов Этапа 3.0 (APP_DIR / "manuals") ---
+# Индексируется локально в data/manuals.db и в дистрибутив не попадает.
+manuals/
+
 # --- Реестр офисов и результаты опроса (создаются локально) ---
 data/offices.csv
 data/offices.tsv

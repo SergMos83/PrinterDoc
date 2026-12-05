@@ -7,6 +7,20 @@ XML-бомб и внешних сущностей, снятие предупре
 `AttributeError`) поглощаются на уровне снимка: повреждённый XML одной
 прошивки не прерывает пакетный скан парка. `print()` и `input()` не
 используются.
+
+Когда HTTP/HTTPS парсеры EWS (LEDM, Marvell, Samsung SWS) не смогли
+определить модель (интерфейс закрыт паролем `401/403`, отключён или
+аппарат другого вендора), снимок дополняется точечным SNMPv1/v2c-запросом
+`connectors.net_scan.get_snmp_printer_identity`: модель, общий пробег и
+серийный номер берутся из стандартных OID Printer-MIB /
+HOST-RESOURCES-MIB (`hrDeviceDescr`, `sysDescr`, `prtMarkerLifeCount`,
+`prtGeneralSerialNumber`) вместо статуса «Неизвестная модель».
+
+Функция `collect_raw_fingerprint` собирает «сырой отпечаток» незнакомого
+устройства (статусы и заголовки HTTP/HTTPS, фрагменты HTML/JSON-ответов,
+состояние портов и значения SNMP OID) в диагностический текст, который
+`save_raw_fingerprint` сохраняет в `reports/fingerprint_<ip>.txt` для
+быстрой разработки новых парсеров.
 """
 
 from __future__ import annotations
@@ -14,6 +28,8 @@ from __future__ import annotations
 import asyncio
 import html
 import re
+from datetime import datetime
+from pathlib import Path
 from typing import Any
 
 import aiohttp
@@ -21,12 +37,19 @@ import defusedxml.ElementTree as ET
 from aiohpprinter import HpPrinter, HpPrinterError
 
 from config.settings import EWS_TIMEOUT, NON_PRINTER_KEYWORDS, PRINTER_KEYWORDS
+from config.user_settings import load_user_settings
 from connectors.ews_legacy import (
     get_legacy_event_log,
     get_legacy_hp_data,
     title_is_printer,
 )
 from connectors.ews_sws import get_sws_snapshot
+from connectors.net_scan import (
+    SNMP_FALLBACK_OIDS,
+    get_snmp_printer_identity,
+    query_snmp_values,
+    tcp_probe,
+)
 
 # Содержимое тега <title> главной страницы EWS (без учёта регистра).
 _HTML_TITLE_RE: re.Pattern[str] = re.compile(
@@ -70,6 +93,41 @@ _LOCK_EVIDENCE_HEADERS: tuple[str, ...] = (
 # Сколько символов тела ответа 401/403 анализировать на признаки принтера.
 _LOCK_BODY_LIMIT: int = 2000
 
+# Таймаут одного HTTP-запроса при снятии «сырого отпечатка», секунды.
+_FINGERPRINT_TIMEOUT: float = 4.0
+
+# Таймауты TCP-проверки портов и SNMP-запроса отпечатка, секунды.
+_FINGERPRINT_PORT_TIMEOUT: float = 1.0
+_FINGERPRINT_SNMP_TIMEOUT: float = 1.0
+
+# Порты, состояние которых фиксируется в отпечатке (EWS и прямая печать).
+_FINGERPRINT_PORTS: tuple[int, ...] = (80, 443, 9100)
+
+# Эндпоинты, ответы которых попадают в отпечаток: главная страница EWS,
+# LEDM-документы HP, JSON Samsung SWS и HTML-журнал старого EWS.
+_FINGERPRINT_PATHS: tuple[str, ...] = (
+    "/",
+    _CONFIG_PATH,
+    _USAGE_PATH,
+    _LOGS_PATH,
+    "/sws/app/information/home/home.json",
+    "/SSI/info_eventlog.htm",
+)
+
+# Заголовки ответа, которые сохраняются в отпечатке.
+_FINGERPRINT_HEADERS: tuple[str, ...] = (
+    "Server",
+    "Content-Type",
+    "WWW-Authenticate",
+    "X-Powered-By",
+    "Content-Length",
+)
+
+# Сколько символов тела ответа сохранять в отпечатке.
+_FINGERPRINT_BODY_LIMIT: int = 1200
+
+# Символы, недопустимые в имени файла отпечатка (IP-адрес пишется как есть).
+_UNSAFE_FILE_CHARS_RE: re.Pattern[str] = re.compile(r"[^0-9A-Za-z._-]")
 
 
 def _local_name(tag: str) -> str:
@@ -340,6 +398,70 @@ def minimal_online_snapshot(
     return snapshot
 
 
+async def _fill_from_snmp(
+    snapshot: dict[str, Any],
+    ip: str,
+) -> dict[str, Any]:
+    """Дополнить снимок моделью, пробегом и серийным номером из SNMPv1/v2c.
+
+    Фоллбэк выполняется, когда HTTP/HTTPS парсеры EWS (LEDM, Marvell,
+    Samsung SWS) не смогли определить модель: интерфейс закрыт паролем
+    (401/403), отключён производителем или аппарат другого вендора.
+    Запрашиваются стандартные OID Printer-MIB / HOST-RESOURCES-MIB
+    (`hrDeviceDescr`, `sysDescr`, `prtMarkerLifeCount`,
+    `prtGeneralSerialNumber`), поэтому вместо «Неизвестная модель» в
+    `PrinterScanResult` попадает реальное название аппарата, а общий
+    пробег и серийный номер сохраняются в истории `storage.db`.
+
+    Уже известные значения не перезаписываются. Если устройство не
+    ответило на SNMP-запросы, снимок возвращается без изменений.
+    """
+    model = str(snapshot.get("model") or "").strip()
+    page_count = snapshot.get("page_count")
+    has_pages = (
+        isinstance(page_count, int)
+        and not isinstance(page_count, bool)
+        and page_count > 0
+    )
+    details = snapshot.get("device_info")
+    device_info: dict[str, Any] = (
+        dict(details) if isinstance(details, dict) else {}
+    )
+    serial_number = str(device_info.get("serial_number") or "").strip()
+
+    if model and has_pages and serial_number:
+        return snapshot
+
+    identity = await get_snmp_printer_identity(ip)
+    if identity is None:
+        return snapshot
+
+    if not model:
+        snmp_model = str(identity.get("model") or "").strip()
+        if snmp_model:
+            snapshot["model"] = snmp_model
+
+    snmp_pages = identity.get("page_count")
+    if (
+        not has_pages
+        and isinstance(snmp_pages, int)
+        and not isinstance(snmp_pages, bool)
+        and snmp_pages > 0
+    ):
+        snapshot["page_count"] = snmp_pages
+        usage = snapshot.get("usage")
+        if isinstance(usage, dict) and not usage.get("total_pages"):
+            usage["total_pages"] = snmp_pages
+
+    if not serial_number:
+        snmp_serial = str(identity.get("serial_number") or "").strip()
+        if snmp_serial:
+            device_info["serial_number"] = snmp_serial
+            snapshot["device_info"] = device_info
+
+    return snapshot
+
+
 async def _read_http_status(
     session: aiohttp.ClientSession, url: str
 ) -> tuple[int, str]:
@@ -548,6 +670,13 @@ async def get_hp_snapshot(
        `Deep Sleep (TCP 9100)`; ранее известные модель и серийный номер
        сохраняются в базе смарт-слиянием.
 
+    Пустые модель, общий пробег и серийный номер дополняются
+    SNMPv1/v2c-фоллбэком (`_fill_from_snmp`): если HTTP/HTTPS парсеры
+    модель не дали (закрытый EWS `401/403`, аппарат другого вендора),
+    стандартные OID `hrDeviceDescr`/`sysDescr`, `prtMarkerLifeCount` и
+    `prtGeneralSerialNumber` заполняют снимок, поэтому в
+    `PrinterScanResult` не попадает «Неизвестная модель».
+
     Параметр `raise_network_errors` управляет обработкой сетевых сбоев:
     при `True` исходное исключение (`aiohttp.ClientConnectorError`,
     `OSError`, `asyncio.TimeoutError`) пробрасывается вызывающему коду,
@@ -596,7 +725,8 @@ async def get_hp_snapshot(
                 return sws_snapshot
             locked_snapshot = await _locked_ews_snapshot(session, ip)
             if locked_snapshot is not None:
-                return locked_snapshot
+                # EWS закрыт паролем: модель, пробег и S/N добываются по SNMP.
+                return await _fill_from_snmp(locked_snapshot, ip)
             return {"error": "offline"}
 
         # Если библиотека сообщает, что принтер не в сети — пробуем SWS
@@ -610,7 +740,8 @@ async def get_hp_snapshot(
                 return sws_snapshot
             locked_snapshot = await _locked_ews_snapshot(session, ip)
             if locked_snapshot is not None:
-                return locked_snapshot
+                # EWS закрыт паролем: модель, пробег и S/N добываются по SNMP.
+                return await _fill_from_snmp(locked_snapshot, ip)
             if await is_jetdirect_open(ip):
                 return minimal_online_snapshot(DEEP_SLEEP_STATUS)
             if raise_network_errors:
@@ -969,19 +1100,7 @@ async def get_hp_snapshot(
                 if caps.get("has_adf"):
                     has_adf = True
 
-        # IP-камера, видеорегистратор или сетевое оборудование ответили на
-        # порту 80 HTML-страницей, но телеметрии принтера нет — адрес
-        # считается оффлайн и не сохраняется в базе как принтер.
-        if (
-            non_printer_page
-            and not model.strip()
-            and page_count == 0
-            and not toner
-            and not serial_number
-        ):
-            return {"error": "offline"}
-
-        return {
+        snapshot: dict[str, Any] = {
             "model": model,
             "status": status,
             "toner": toner,
@@ -1004,6 +1123,35 @@ async def get_hp_snapshot(
             "capabilities": {"is_mfp": is_mfp, "has_adf": has_adf},
             "jams": jams,
         }
+
+        # --- SNMPv1/v2c фоллбэк (LEDM, Marvell и SWS модель не дали) ---
+        # Аппарат ответил по сети, но модель осталась пустой: EWS закрыт
+        # паролем, не поддерживает LEDM/SWS или принадлежит другому
+        # вендору. Стандартные OID Printer-MIB / HOST-RESOURCES-MIB дают
+        # модель, общий пробег и серийный номер, поэтому в
+        # `PrinterScanResult` не попадает «Неизвестная модель».
+        snapshot = await _fill_from_snmp(snapshot, ip)
+
+        # IP-камера, видеорегистратор или сетевое оборудование ответили на
+        # порту 80 HTML-страницей, но телеметрии принтера нет (в том числе
+        # после SNMP-фоллбэка) — адрес считается оффлайн и не сохраняется
+        # в базе как принтер.
+        snapshot_details = snapshot.get("device_info")
+        snapshot_serial = (
+            snapshot_details.get("serial_number")
+            if isinstance(snapshot_details, dict)
+            else None
+        )
+        if (
+            non_printer_page
+            and not str(snapshot.get("model") or "").strip()
+            and not snapshot.get("page_count")
+            and not snapshot.get("toner")
+            and not snapshot_serial
+        ):
+            return {"error": "offline"}
+
+        return snapshot
 
 
 async def get_event_log(ip: str) -> list[dict[str, Any]]:
@@ -1102,3 +1250,142 @@ async def get_event_log(ip: str) -> list[dict[str, Any]]:
         return await get_legacy_event_log(ip)
 
     return events
+
+
+def _fingerprint_snippet(text: str, limit: int = _FINGERPRINT_BODY_LIMIT) -> str:
+    """Сжать тело ответа EWS в один читаемый фрагмент ограниченной длины.
+
+    Переходы строк и повторяющиеся пробелы сворачиваются, чтобы в отпечатке
+    поместилось начало HTML/JSON-ответа, а не разметка страницы целиком.
+    """
+    compact = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(compact) <= limit:
+        return compact
+    return compact[:limit].rstrip() + " …[обрезано]"
+
+
+async def _fingerprint_entry(
+    session: aiohttp.ClientSession,
+    url: str,
+) -> str:
+    """Собрать блок отпечатка по одному URL: статус, заголовки, фрагмент.
+
+    Сетевые сбои (таймаут, разрыв соединения) не прерывают снятие
+    отпечатка: в блок записывается имя исключения, а остальные эндпоинты
+    опрашиваются дальше.
+    """
+    head = f"--- {url} ---"
+    try:
+        async with session.get(url, ssl=False) as response:
+            status = response.status
+            headers = " | ".join(
+                f"{name}: {response.headers.get(name)}"
+                for name in _FINGERPRINT_HEADERS
+                if response.headers.get(name)
+            )
+            body = await response.text(errors="ignore")
+    except (TimeoutError, aiohttp.ClientError, OSError) as exc:
+        return "\n".join((head, f"Ответ: нет ({type(exc).__name__})", ""))
+
+    return "\n".join(
+        (
+            head,
+            f"Статус: {status}",
+            f"Заголовки: {headers or '—'}",
+            "Фрагмент ответа:",
+            _fingerprint_snippet(body) or "—",
+            "",
+        )
+    )
+
+
+async def collect_raw_fingerprint(ip: str) -> str:
+    """Собрать «сырой отпечаток» устройства для разработки новых парсеров.
+
+    Выполняет параллельно три группы запросов и объединяет результат в
+    форматированный диагностический текст:
+
+    * состояние TCP-портов 80, 443 и 9100 (EWS и прямая печать);
+    * ответы HTTP и HTTPS по ключевым путям — главная страница EWS,
+      LEDM-документы `ProductConfigDyn.xml` / `ProductUsageDyn.xml` /
+      `ProductLogsDyn.xml`, JSON Samsung SWS и HTML-журнал старого EWS
+      (статус-код, заголовки `Server` / `Content-Type` /
+      `WWW-Authenticate` / `X-Powered-By` и фрагмент тела ответа);
+    * значения базовых OID `SNMP_FALLBACK_OIDS` (`hrDeviceDescr`,
+      `sysDescr`, `prtMarkerLifeCount`, `prtGeneralSerialNumber`).
+
+    Отпечаток сохраняется в `reports/fingerprint_<ip>.txt` функцией
+    `save_raw_fingerprint`: по нему видно, какие эндпоинты и OID отвечают у
+    незнакомой модели, и какой парсер нужно добавить. Сетевые сбои не
+    считаются ошибкой — они попадают в текст отпечатка.
+    """
+    timeout = aiohttp.ClientTimeout(total=_FINGERPRINT_TIMEOUT)
+    urls = [
+        f"{scheme}://{ip}{path}"
+        for scheme in _SCHEMES
+        for path in _FINGERPRINT_PATHS
+    ]
+
+    async with aiohttp.ClientSession(
+        timeout=timeout, connector=aiohttp.TCPConnector(ssl=False)
+    ) as session:
+        http_blocks, ports, snmp_values = await asyncio.gather(
+            asyncio.gather(
+                *(_fingerprint_entry(session, url) for url in urls)
+            ),
+            asyncio.gather(
+                *(
+                    tcp_probe(ip, port, _FINGERPRINT_PORT_TIMEOUT)
+                    for port in _FINGERPRINT_PORTS
+                )
+            ),
+            query_snmp_values(ip, timeout=_FINGERPRINT_SNMP_TIMEOUT),
+        )
+
+    lines: list[str] = [
+        f"PrintDoctor — сырой отпечаток устройства {ip}",
+        f"Снято: {datetime.now():%Y-%m-%d %H:%M:%S}",
+        "",
+        "=== TCP-порты ===",
+    ]
+    for port, is_open in zip(_FINGERPRINT_PORTS, ports):
+        lines.append(f"{port}/tcp: {'открыт' if is_open else 'закрыт'}")
+
+    lines.extend(("", "=== SNMPv1/v2c (community public) ==="))
+    if snmp_values:
+        for name, oid in SNMP_FALLBACK_OIDS:
+            value = snmp_values.get(oid) or "нет ответа"
+            lines.append(f"{oid} ({name}): {value}")
+    else:
+        lines.append(
+            "Устройство не ответило на SNMP-запросы: порт 161 закрыт или "
+            "community отличается от public."
+        )
+
+    lines.extend(("", "=== Ответы HTTP/HTTPS ==="))
+    lines.extend(http_blocks)
+    return "\n".join(lines).rstrip() + "\n"
+
+
+async def save_raw_fingerprint(
+    ip: str,
+    reports_dir: Path | None = None,
+) -> Path:
+    """Снять «сырой отпечаток» устройства и сохранить его в текстовый файл.
+
+    Файл `reports/fingerprint_<ip>.txt` пишется в каталог отчётов из
+    пользовательских настроек (`load_user_settings().reports_dir`) либо в
+    явно переданный `reports_dir`; каталог создаётся автоматически.
+    Возвращает путь к сохранённому файлу.
+    """
+    text = await collect_raw_fingerprint(ip)
+    directory = (
+        Path(reports_dir)
+        if reports_dir is not None
+        else Path(load_user_settings().reports_dir)
+    )
+    directory.mkdir(parents=True, exist_ok=True)
+    safe_ip = _UNSAFE_FILE_CHARS_RE.sub("_", str(ip).strip()) or "device"
+    path = directory / f"fingerprint_{safe_ip}.txt"
+    path.write_text(text, encoding="utf-8")
+    return path

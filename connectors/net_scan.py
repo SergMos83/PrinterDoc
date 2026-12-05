@@ -12,6 +12,8 @@ import asyncio
 import contextlib
 import ipaddress
 import re
+from collections.abc import Sequence
+from typing import Any
 
 import aiohttp
 import defusedxml.ElementTree as ET
@@ -29,6 +31,43 @@ from pysnmp.hlapi.v3arch.asyncio import (
 IDENTIFY_CONCURRENCY_DEFAULT: int = 20
 
 SYS_DESCR_OID: str = "1.3.6.1.2.1.1.1.0"
+
+# Стандартные OID Printer-MIB / HOST-RESOURCES-MIB для точечного фоллбэка,
+# когда HTTP/HTTPS парсеры EWS (LEDM, Marvell, Samsung SWS) не смогли
+# определить модель: интерфейс закрыт паролем (401/403), отключён или
+# аппарат другого вендора.
+HR_DEVICE_DESCR_OID: str = "1.3.6.1.2.1.25.3.2.1.3.1"
+PRT_MARKER_LIFE_COUNT_OID: str = "1.3.6.1.2.1.43.10.2.1.4.1.1"
+PRT_GENERAL_SERIAL_NUMBER_OID: str = "1.3.6.1.2.1.43.5.1.1.17.1"
+
+# Порядок опроса OID фоллбэка и их подписи (используются в «сыром
+# отпечатке» устройства и в диагностических выгрузках).
+SNMP_FALLBACK_OIDS: tuple[tuple[str, str], ...] = (
+    ("hrDeviceDescr", HR_DEVICE_DESCR_OID),
+    ("sysDescr", SYS_DESCR_OID),
+    ("prtMarkerLifeCount", PRT_MARKER_LIFE_COUNT_OID),
+    ("prtGeneralSerialNumber", PRT_GENERAL_SERIAL_NUMBER_OID),
+)
+
+# Версии SNMP (`mpModel`): 1 — v2c (основная), 0 — v1 (фоллбэк для старых
+# JetDirect, которые не понимают v2c).
+SNMP_MP_MODELS: tuple[int, ...] = (1, 0)
+
+# Community по умолчанию: у парка принтеров офиса SNMP обычно открыт «public».
+SNMP_DEFAULT_COMMUNITY: str = "public"
+
+# Таймаут одного SNMP-запроса фоллбэка по умолчанию, секунды.
+SNMP_FALLBACK_TIMEOUT: float = 1.5
+
+# Тексты ответов pysnmp на отсутствующий OID: такие значения не являются
+# данными принтера и не попадают в снимок.
+_SNMP_PLACEHOLDER_MARKERS: tuple[str, ...] = (
+    "no such object",
+    "no such instance",
+    "no more variables",
+    "end of mib",
+)
+
 KNOWN_PRINTER_VENDORS: tuple[str, ...] = (
     "HP",
     "HEWLETT-PACKARD",
@@ -213,6 +252,163 @@ async def _query_snmp_sysdescr(
         # внешним SnmpEngine управляет вызывающий код.
         if own_engine is not None:
             own_engine.close_dispatcher()
+
+
+async def _snmp_get_value(
+    engine: SnmpEngine,
+    transport_target: UdpTransportTarget,
+    community: str,
+    mp_model: int,
+    oid: str,
+) -> str | None:
+    """
+    Запросить один OID и вернуть текстовое значение либо None.
+
+    Запрос выполняется переданной версией SNMP (`mp_model`: 1 — v2c,
+    0 — v1). Кроме сетевых ошибок подавляются ответы SNMP об отсутствии
+    объекта (`No Such Object`, `No Such Instance`, `end of Mib`): такие
+    значения не являются данными принтера.
+    """
+    try:
+        error_indication, error_status, _error_index, var_binds = await get_cmd(
+            engine,
+            CommunityData(community, mpModel=mp_model),
+            transport_target,
+            ContextData(),
+            ObjectType(ObjectIdentity(oid)),
+        )
+    except (TimeoutError, OSError):
+        return None
+
+    if error_indication or error_status or not var_binds:
+        return None
+
+    value = str(var_binds[0][1]).strip()
+    if not value:
+        return None
+    if any(marker in value.lower() for marker in _SNMP_PLACEHOLDER_MARKERS):
+        return None
+    return value
+
+
+async def _snmp_get_all(
+    ip: str,
+    oids: Sequence[str],
+    community: str,
+    timeout: float,
+    mp_model: int,
+) -> dict[str, str]:
+    """
+    Прочитать список OID одной версией SNMP и вернуть найденные значения.
+
+    Все OID запрашиваются параллельно одним `SnmpEngine`, поэтому фоллбэк
+    занимает не больше одного таймаута, даже когда устройство не отвечает
+    на часть запросов. Диспетчер движка закрывается в блоке `finally`.
+    """
+    engine = SnmpEngine()
+    try:
+        try:
+            transport_target = await UdpTransportTarget.create(
+                (ip, 161), timeout=timeout, retries=0
+            )
+        except (TimeoutError, OSError):
+            return {}
+
+        results = await asyncio.gather(
+            *(
+                _snmp_get_value(
+                    engine, transport_target, community, mp_model, oid
+                )
+                for oid in oids
+            )
+        )
+    finally:
+        engine.close_dispatcher()
+
+    return {
+        oid: value for oid, value in zip(oids, results) if value is not None
+    }
+
+
+async def query_snmp_values(
+    ip: str,
+    oids: Sequence[str] | None = None,
+    community: str = SNMP_DEFAULT_COMMUNITY,
+    timeout: float = SNMP_FALLBACK_TIMEOUT,
+) -> dict[str, str]:
+    """
+    Точечно прочитать значения OID по SNMPv2c, при неудаче — по SNMPv1.
+
+    По умолчанию опрашиваются стандартные OID `SNMP_FALLBACK_OIDS`
+    (`hrDeviceDescr`, `sysDescr`, `prtMarkerLifeCount`,
+    `prtGeneralSerialNumber`). Возвращает словарь «OID → значение»;
+    пустой словарь означает, что устройство не ответило ни по одной
+    версии протокола (порт 161 закрыт, community отличается от `public`).
+    """
+    targets: tuple[str, ...] = (
+        tuple(oids)
+        if oids
+        else tuple(oid for _name, oid in SNMP_FALLBACK_OIDS)
+    )
+
+    for mp_model in SNMP_MP_MODELS:
+        values = await _snmp_get_all(ip, targets, community, timeout, mp_model)
+        if values:
+            return values
+    return {}
+
+
+def _parse_snmp_pages(value: str | None) -> int | None:
+    """Разобрать счётчик страниц из значения `prtMarkerLifeCount`."""
+    if value is None:
+        return None
+    text = value.strip().replace(" ", "").replace("\u00a0", "")
+    if not text.isdigit():
+        return None
+    pages = int(text)
+    return pages if pages > 0 else None
+
+
+async def get_snmp_printer_identity(
+    ip: str,
+    timeout: float = SNMP_FALLBACK_TIMEOUT,
+) -> dict[str, Any] | None:
+    """
+    Определить модель, пробег и серийный номер принтера точечным SNMP-запросом.
+
+    Используется в цепочке опроса после HTTP/HTTPS парсеров EWS (LEDM,
+    Marvell, Samsung SWS), когда модель осталась пустой: EWS закрыт
+    паролем (401/403), отключён или аппарат другого вендора. Модель берётся
+    из `hrDeviceDescr`, при его отсутствии — из `sysDescr` (фрагмент после
+    `MODEL:` либо первые 100 символов), пробег — из `prtMarkerLifeCount`,
+    серийный номер — из `prtGeneralSerialNumber`.
+
+    Возвращает словарь `{"model", "page_count", "serial_number"}` либо
+    `None`, если устройство не ответило на SNMP-запросы.
+    """
+    values = await query_snmp_values(ip, timeout=timeout)
+    if not values:
+        return None
+
+    model = str(values.get(HR_DEVICE_DESCR_OID) or "").strip()
+    if not model:
+        sys_descr = values.get(SYS_DESCR_OID)
+        if sys_descr:
+            model = _parse_snmp_model(sys_descr)
+
+    serial_number = (
+        str(values.get(PRT_GENERAL_SERIAL_NUMBER_OID) or "").strip() or None
+    )
+    page_count = _parse_snmp_pages(values.get(PRT_MARKER_LIFE_COUNT_OID))
+
+    if not model.strip() and serial_number is None and page_count is None:
+        return None
+
+    return {
+        "model": model.strip() or None,
+        "page_count": page_count,
+        "serial_number": serial_number,
+    }
 
 
 async def _query_hp_ews_model(

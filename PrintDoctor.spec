@@ -5,8 +5,8 @@
 попадают только read-only ресурсы (`assets/` с иконками и
 `config/default_model_specs.json`), а изменяемые данные пользователя
 (`data/printdoctor.db`, `data/user_settings.json`, `data/offices.csv`,
-`reports/*`) создаются рядом с `.exe` при первом запуске и в дистрибутив
-не включаются.
+`data/manuals.db`, `manuals/*.pdf`, `reports/*`) создаются рядом с `.exe`
+при первом запуске и в дистрибутив не включаются.
 
 Сборка: `pyinstaller --clean --noconfirm PrintDoctor.spec`.
 Результат: `dist/PrintDoctor/PrintDoctor.exe` (`--onedir`, без консольного
@@ -31,7 +31,8 @@ datas += collect_data_files("customtkinter")
 # Каталоги изменяемых данных пользователя, которые не входят в дистрибутив.
 # Исключаются только пути первого уровня от корня проекта, поэтому
 # вложенные ресурсы (`assets/...`, `config/...`) остаются в сборке.
-_USER_DATA_ROOTS: tuple[str, ...] = ("data", "reports")
+# `manuals` — папка PDF-мануалов Этапа 3.0 рядом с `.exe`.
+_USER_DATA_ROOTS: tuple[str, ...] = ("data", "reports", "manuals")
 
 # Префиксы путей первого уровня (`data/`, `reports/`) для проверки вложенных
 # файлов этих каталогов.
@@ -66,7 +67,8 @@ datas = [entry for entry in datas if not _is_user_data(entry[0])]
 
 # --- Скрытые импорты ------------------------------------------------------
 # `defusedxml` разбирает XML EWS, `openpyxl` — Excel-реестр и сводки,
-# `PIL` — иконки интерфейса, `aiohttp`/`pysnmp` — сетевой опрос принтеров.
+# `PIL` — иконки интерфейса, `aiohttp`/`pysnmp` — сетевой опрос принтеров,
+# `pypdf` — постраничное чтение PDF-мануалов (`storage/manuals_db.py`).
 hiddenimports: list[str] = [
     "customtkinter",
     "defusedxml",
@@ -78,6 +80,8 @@ hiddenimports: list[str] = [
     "aiohttp",
     "pysnmp",
     "pysnmp.hlapi.v3arch.asyncio",
+    "pypdf",
+    "pypdf.errors",
 ]
 hiddenimports += collect_submodules("pysnmp.hlapi")
 if importlib.util.find_spec("aiohpprinter") is not None:
