@@ -8,6 +8,10 @@
   таблицам `ttk.Treeview` без перезапуска;
 * отображение пути к базе SQLite, каталога отчётов и файла реестра
   офисов;
+* кнопка **«Настройка сетей и реестра»**, открывающая модальное окно
+  `NetworkRegistryDialog` (форма локации, таблица `offices.csv`, импорт и
+  экспорт Excel, шаблон); после правок реестр перечитывается, и
+  `ScannerView` сразу видит новые офисы;
 * поля паузы между офисами и таймаута быстрой проверки стенда;
 * кнопка импорта `offices.csv` (копирует выбранный файл в каталог
   данных и перечитывает реестр офисов).
@@ -33,6 +37,7 @@ from config.user_settings import (
     save_user_settings,
 )
 from gui import theme
+from gui.views.network_registry_dialog import NetworkRegistryDialog
 
 if TYPE_CHECKING:
     from gui.app import PrintDoctorApp
@@ -75,6 +80,7 @@ class SettingsView(ctk.CTkFrame):
         self._app = app
         self._settings = load_user_settings()
         self._vars: dict[str, StringVar] = {}
+        self._network_dialog: NetworkRegistryDialog | None = None
 
         self._build()
         self._fill(self._settings)
@@ -179,8 +185,27 @@ class SettingsView(ctk.CTkFrame):
             entry.grid(row=index, column=1, sticky="ew", pady=3)
             entry.configure(state="readonly")
 
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.grid(
+            row=4,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=14,
+            pady=(8, 12),
+        )
         ctk.CTkButton(
-            card,
+            actions,
+            text="Настройка сетей и реестра",
+            width=250,
+            height=_ENTRY_HEIGHT,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color=theme.ON_ACCENT,
+            command=self._open_network_dialog,
+        ).pack(side="left")
+        ctk.CTkButton(
+            actions,
             text="Импортировать offices.csv",
             width=250,
             height=_ENTRY_HEIGHT,
@@ -188,14 +213,7 @@ class SettingsView(ctk.CTkFrame):
             hover_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
             command=self._import_offices,
-        ).grid(
-            row=4,
-            column=0,
-            columnspan=2,
-            sticky="w",
-            padx=14,
-            pady=(8, 12),
-        )
+        ).pack(side="left", padx=(8, 0))
 
     def _build_probe_card(self) -> None:
         """Создать карточку параметров опроса: пауза и таймаут."""
@@ -353,6 +371,32 @@ class SettingsView(ctk.CTkFrame):
         self._fill(settings)
         self._set_status(f"Настройки сохранены: {USER_SETTINGS_PATH}")
         self._app.on_settings_saved(settings)
+
+    def _open_network_dialog(self) -> None:
+        """Открыть модальное окно «Настройка сетей и реестра».
+
+        Повторный щелчок по кнопке не создаёт второе окно: уже открытый
+        диалог поднимается наверх и получает фокус.
+        """
+        dialog = self._network_dialog
+        if dialog is not None and dialog.winfo_exists():
+            dialog.deiconify()
+            dialog.lift()
+            dialog.focus_force()
+            return
+        self._network_dialog = NetworkRegistryDialog(
+            self, on_registry_changed=self._on_registry_changed
+        )
+
+    def _on_registry_changed(self) -> None:
+        """Перечитать реестр офисов после правок окна сетей и реестра.
+
+        Вызывается диалогом после сохранения `offices.csv`: приложение
+        обновляет мультивыбор офисов в `ScannerView`, реестр принтеров и
+        аналитику, а страница настроек показывает подтверждение.
+        """
+        self._app.on_offices_reloaded()
+        self._set_status("Реестр офисов обновлён после правки сетей")
 
     def _import_offices(self) -> None:
         """Импортировать выбранный `offices.csv` и перечитать реестр."""

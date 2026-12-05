@@ -1,9 +1,15 @@
 # connectors/registry.py
 """Реестр офисов и пакетная проверка принтеров в подсетях.
 
-Модуль загружает таблицу локаций из CSV/TSV (файл, сохранённый из Excel),
-формирует список целей для опроса в 50-м диапазоне подсети и асинхронно
-диагностирует принтеры через `connectors.ews_hp`.
+Модуль загружает таблицу локаций из CSV/TSV/XLSX (файл, сохранённый из
+Excel), формирует список целей для опроса в 50-м диапазоне подсети и
+асинхронно диагностирует принтеры через `connectors.ews_hp`.
+
+Обязательна только подсеть: пустой код локации генерируется автоматически
+(`NET-01`, `NET-192-168-1-0`), пустые контакты сохраняются как пустая
+строка, а некорректные строки таблицы пропускаются без исключений.
+Хелперы `save_offices_csv`, `export_offices_xlsx` и `create_template_xlsx`
+позволяют окну «Настройки» управлять реестром без ручной правки файла.
 """
 
 import asyncio
@@ -12,15 +18,25 @@ import errno
 import io
 import ipaddress
 import re
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
+from zipfile import BadZipFile
 
 import aiohttp
 from aiohpprinter import HpPrinterError
+from openpyxl import Workbook, load_workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils.exceptions import InvalidFileException
+from openpyxl.worksheet.worksheet import Worksheet
 
-from config.settings import PRINTER_SCAN_COUNT, PRINTER_START_OCTET
+from config.settings import (
+    OFFICES_FILE_PATH,
+    PRINTER_SCAN_COUNT,
+    PRINTER_START_OCTET,
+)
+from config.user_settings import load_user_settings
 from connectors.ews_hp import (
     DEEP_SLEEP_STATUS,
     get_event_log,
@@ -49,9 +65,19 @@ _COLUMN_ALIASES: dict[str, tuple[str, ...]] = {
     "address": ("адрес", "address"),
 }
 
-# Код локации: 2–32 символа без пробелов и разделителей таблицы
-# (например, MSK1, DELTA, SKK/SOCH, СПБ-2).
-_OFFICE_CODE_RE: re.Pattern[str] = re.compile(r"^[^\s;\t\r\n]{2,32}$")
+# Код локации: 1–32 символа без пробелов и разделителей таблицы
+# (например, MSK1, DELTA, SKK/SOCH, СПБ-2). Пустой код заменяется
+# автоматическим (`NET-01`), поэтому длина в один символ тоже допустима.
+_OFFICE_CODE_RE: re.Pattern[str] = re.compile(r"^[^\s;\t\r\n]{1,32}$")
+
+# Символы, которые при нормализации кода локации заменяются дефисом.
+_CODE_SEPARATORS_RE: re.Pattern[str] = re.compile(r"[\s;,]+")
+
+# Максимальная длина кода локации (совпадает с `_OFFICE_CODE_RE`).
+_MAX_CODE_LENGTH: int = 32
+
+# Префикс автоматически сгенерированного кода локации.
+_FALLBACK_CODE_PREFIX: str = "NET"
 
 # Разделители токенов CLI-аргументов: пробелы, запятые и точки с запятой.
 _TOKEN_SPLIT_RE: re.Pattern[str] = re.compile(r"[\s,;]+")
@@ -59,6 +85,49 @@ _TOKEN_SPLIT_RE: re.Pattern[str] = re.compile(r"[\s,;]+")
 # Поддерживаемые разделители CSV/TSV.
 _SEMICOLON: str = ";"
 _TAB: str = "\t"
+
+# Заголовок, разделитель и кодировка CSV-файла реестра офисов.
+_CSV_HEADER: tuple[str, ...] = ("имя", "сеть", "телефон", "город", "адрес")
+_CSV_DELIMITER: str = ";"
+_CSV_ENCODING: str = "utf-8-sig"
+
+# Расширения Excel-файлов, которые читает `load_offices_table`.
+_XLSX_SUFFIXES: frozenset[str] = frozenset({".xlsx", ".xlsm"})
+
+# Названия листов XLSX-реестра и листа с подсказками шаблона.
+_REGISTRY_SHEET_TITLE: str = "Офисы"
+_REGISTRY_NOTES_SHEET_TITLE: str = "Инструкция"
+
+# Ширины колонок XLSX-реестра офисов в порядке `_CSV_HEADER`.
+_XLSX_COLUMN_WIDTHS: tuple[int, ...] = (18, 22, 16, 22, 40)
+
+# Пример строки шаблона: обязательна только подсеть, остальное можно менять.
+_TEMPLATE_SAMPLE_ROW: tuple[str, ...] = (
+    "MSK1",
+    "192.168.1.0/24",
+    "доб. 1234",
+    "Москва",
+    "ул. Ленина, 1",
+)
+
+# Подсказки листа «Инструкция» XLSX-шаблона реестра офисов.
+_TEMPLATE_NOTES: tuple[str, ...] = (
+    "Реестр офисов PrinterDoc: заполните строки листа «Офисы».",
+    "Обязательна только колонка «сеть»: пустой или битый адрес — "
+    "строка пропускается.",
+    "Колонка «имя» необязательна: пустой код заменяется на NET-01, "
+    "NET-02 и далее.",
+    "Допустимые адреса сети: 192.168.1.0/24, 192.168.1.0, "
+    "192.168.1.10/24, 10.15.20.",
+    "Запятые в адресе сети заменяются точками: 10,15,20,0 → 10.15.20.0.",
+    "Телефон, город и адрес можно оставить пустыми.",
+    "Сохраните файл и укажите его в окне «Настройки» либо в CLI через --file.",
+)
+
+# Оформление заголовка и примера строки XLSX-реестра офисов.
+_HEADER_FILL: PatternFill = PatternFill("solid", fgColor="1F4E78")
+_HEADER_FONT: Font = Font(bold=True, color="FFFFFF")
+_SAMPLE_FONT: Font = Font(italic=True, color="7F7F7F")
 
 # Быстрая проверка доступности принтера: TCP-порт и таймаут в секундах.
 _TCP_PROBE_PORT: int = 80
@@ -73,46 +142,116 @@ _DEEP_SCAN_FIRST_OCTET: int = 1
 _DEEP_SCAN_LAST_OCTET: int = 254
 
 
+def normalize_subnet(value: str) -> str:
+    """Нормализовать адрес сети офиса и вернуть его без длины маски.
+
+    Значение обрезается по краям, запятые заменяются точками (частая
+    опечатка при вводе `10,15,20,0`). Поддержаны форматы:
+
+    * стандартный CIDR — `192.168.1.0/24`, `192.168.1.10/24`: маска
+      применяется нестрого (`strict=False`), адрес хоста приводится к
+      адресу сети, поэтому для опроса остаётся диапазон `.1–.254`;
+    * неполная запись из трёх октетов — `10.15.20.` или `10.15.20`:
+      трактуется как сеть `/24` (`10.15.20.0`);
+    * запись из одного-двух октетов — `10` или `10.15`: дополняется
+      нулями до `/8` и `/16` соответственно;
+    * полный адрес без маски — `192.168.1.10`: трактуется как сеть `/24`.
+
+    Возвращает адрес сети без маски (`192.168.1.0`) — именно в таком виде
+    его хранит `OfficeLocation.subnet` и ожидают `expand_office_targets`,
+    CLI и GUI. При пустом или некорректном значении выбрасывает
+    `ValueError`: загрузчик таблицы ловит его и пропускает строку.
+    """
+    text = str(value).strip().replace(",", ".")
+    if not text:
+        raise ValueError("Адрес сети не заполнен")
+
+    if "/" in text:
+        try:
+            network = ipaddress.ip_network(text, strict=False)
+        except ValueError as exc:
+            raise ValueError(f"Некорректный адрес сети: {text!r}") from exc
+        if network.version != 4:
+            raise ValueError(f"Поддерживаются только IPv4-сети: {text!r}")
+        return str(network.network_address)
+
+    parts = [part.strip() for part in text.split(".")]
+    while parts and not parts[-1]:
+        parts.pop()
+    if not 1 <= len(parts) <= 4 or any(
+        not part.isdigit() for part in parts
+    ):
+        raise ValueError(f"Некорректный адрес сети: {text!r}")
+
+    prefix = 24 if len(parts) >= 3 else 8 * len(parts)
+    candidate = ".".join([*parts, *(["0"] * (4 - len(parts)))])
+    try:
+        network = ipaddress.ip_network(f"{candidate}/{prefix}", strict=False)
+    except ValueError as exc:
+        raise ValueError(f"Некорректный адрес сети: {text!r}") from exc
+    return str(network.network_address)
+
+
 @dataclass(slots=True)
 class OfficeLocation:
-    """Локация (офис) из реестра: код, подсеть и контактные данные."""
+    """Локация (офис) из реестра: код, подсеть и контактные данные.
 
-    code: str
-    subnet: str
-    phone: str | None = None
-    city: str | None = None
-    address: str | None = None
+    Обязательна только подсеть: пустой код заменяется автоматическим
+    (`NET-01` при загрузке таблицы либо `NET-192-168-1-0` при создании
+    локации напрямую), а пустые `phone`, `city` и `address` хранятся как
+    пустая строка, поэтому UI показывает их без проверок на `None`.
+    """
+
+    code: str = ""
+    subnet: str = ""
+    phone: str = ""
+    city: str = ""
+    address: str = ""
 
     def __post_init__(self) -> None:
-        """Нормализовать и проверить код локации и адрес сети."""
-        self.code = str(self.code).strip().upper()
-        if _OFFICE_CODE_RE.fullmatch(self.code) is None:
-            raise ValueError(
-                "Код локации должен содержать от 2 до 32 символов "
-                f"без пробелов: {self.code!r}"
-            )
+        """Нормализовать подсеть, код локации и контактные данные."""
+        self.subnet = normalize_subnet(self.subnet)
+        self.code = _normalize_code(self.code, self.subnet)
+        self.phone = _normalize_text(self.phone)
+        self.city = _normalize_text(self.city)
+        self.address = _normalize_text(self.address)
 
-        raw_subnet = str(self.subnet).strip()
-        network_text = raw_subnet if "/" in raw_subnet else f"{raw_subnet}/24"
-        try:
-            network = ipaddress.IPv4Network(network_text, strict=False)
-        except ValueError as exc:
-            raise ValueError(
-                f"Некорректный адрес сети: {raw_subnet!r}"
-            ) from exc
-        self.subnet = str(network.network_address)
 
-        self.phone = _normalize_optional(self.phone)
-        self.city = _normalize_optional(self.city)
-        self.address = _normalize_optional(self.address)
+def _normalize_text(value: str | None) -> str:
+    """Привести необязательное поле: обрезать пробелы, пустое → `""`."""
+    if value is None:
+        return ""
+    return str(value).strip()
 
 
 def _normalize_optional(value: str | None) -> str | None:
     """Привести необязательное поле: обрезать пробелы, пустое → None."""
-    if value is None:
-        return None
-    text = str(value).strip()
-    return text or None
+    return _normalize_text(value) or None
+
+
+def _fallback_code(subnet: str) -> str:
+    """Собрать автоматический код локации из адреса сети.
+
+    Используется, когда колонка «имя» пуста: `192.168.1.0` →
+    `NET-192-168-1-0`. Адрес сети уже нормализован, поэтому код не
+    содержит пробелов и разделителей таблицы.
+    """
+    return f"{_FALLBACK_CODE_PREFIX}-{subnet.replace('.', '-')}"
+
+
+def _normalize_code(value: str, subnet: str) -> str:
+    """Нормализовать код локации, заменив пустое значение автоматическим.
+
+    Пробелы, запятые и точки с запятой внутри кода заменяются дефисом
+    (`МСК 1` → `МСК-1`), длина ограничивается `_MAX_CODE_LENGTH`. Если
+    после нормализации код пуст или не проходит `_OFFICE_CODE_RE`,
+    возвращается автоматический код из адреса сети.
+    """
+    text = _CODE_SEPARATORS_RE.sub("-", str(value or "").strip().upper())
+    text = text.strip("-")[:_MAX_CODE_LENGTH].strip("-")
+    if _OFFICE_CODE_RE.fullmatch(text) is None:
+        return _fallback_code(subnet)
+    return text
 
 
 @dataclass(slots=True)
@@ -165,12 +304,58 @@ def _detect_delimiter(text: str) -> str:
     return _TAB if tabs > semicolons else _SEMICOLON
 
 
+def _cell_text(value: object) -> str:
+    """Привести значение ячейки таблицы к строке без хвоста `.0` у чисел.
+
+    Excel хранит телефон и числовой добавочный как числа с плавающей
+    точкой (`1234.0`), поэтому такие значения приводятся к целым, чтобы
+    в реестре не появлялся номер с хвостом `.0`.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else str(value)
+    return str(value).strip()
+
+
+def _read_xlsx_rows(path: Path) -> list[list[str]]:
+    """Прочитать активный лист XLSX-файла в список строковых значений.
+
+    Книга открывается в режиме `read_only` и закрывается в любом случае.
+    Ошибки чтения (`OSError`, `InvalidFileException`, `BadZipFile`)
+    переводятся в `ValueError` с путём к файлу и текстом причины, поэтому
+    GUI и CLI обрабатывают их как обычную ошибку реестра.
+    """
+    try:
+        workbook = load_workbook(path, read_only=True, data_only=True)
+    except (OSError, InvalidFileException, BadZipFile) as exc:
+        raise ValueError(
+            f"Не удалось прочитать Excel-файл {path}: {exc}"
+        ) from exc
+
+    try:
+        sheet = workbook.active
+        if sheet is None:
+            return []
+        return [
+            [_cell_text(value) for value in row]
+            for row in sheet.iter_rows(values_only=True)
+        ]
+    finally:
+        workbook.close()
+
+
 def _header_map(row: list[str]) -> dict[str, int] | None:
     """
     Распознать строку заголовков и вернуть индексы известных колонок.
 
-    Возвращает `None`, если в строке нет обязательных колонок `имя` и `сеть`,
-    то есть строка является данными, а не заголовком.
+    Возвращает `None`, если в строке нет обязательной колонки «сеть»: без
+    неё строка не может быть заголовком и считается данными. Колонка
+    «имя» необязательна — при её отсутствии код генерируется при загрузке.
     """
     normalized = [cell.strip().lower() for cell in row]
     mapping: dict[str, int] = {}
@@ -179,7 +364,7 @@ def _header_map(row: list[str]) -> dict[str, int] | None:
             if cell in aliases:
                 mapping[key] = index
                 break
-    if "code" in mapping and "subnet" in mapping:
+    if "subnet" in mapping:
         return mapping
     return None
 
@@ -206,59 +391,200 @@ def _row_value(
     return _normalize_optional(row[index])
 
 
+def _auto_code(offices: Sequence[OfficeLocation], taken: set[str]) -> str:
+    """Подобрать свободный автоматический код вида `NET-01` для строки.
+
+    Номер берётся по порядку загруженных строк, а при совпадении с уже
+    занятым кодом увеличивается, поэтому автогенерируемые коды остаются
+    уникальными даже в таблице с десятками безымянных подсетей.
+    """
+    number = len(offices) + 1
+    code = f"{_FALLBACK_CODE_PREFIX}-{number:02d}"
+    while code in taken:
+        number += 1
+        code = f"{_FALLBACK_CODE_PREFIX}-{number:02d}"
+    return code
+
+
 def load_offices_table(path: Path) -> list[OfficeLocation]:
     """
-    Загрузить реестр локаций из CSV/TSV-файла, сохранённого из Excel.
+    Загрузить реестр локаций из CSV/TSV- или XLSX-файла.
 
-    Поддерживаются кодировки `utf-8-sig` и `cp1251`, разделители `;` и `\\t`,
-    наличие строки заголовков (`имя`, `сеть`, `телефон`, `город`, `адрес`)
-    и данные без заголовка. Пустые строки игнорируются, пустые ячейки
-    преобразуются в `None`.
+    Поддерживаются кодировки `utf-8-sig` и `cp1251`, разделители `;` и
+    `\\t`, наличие строки заголовков (`имя`, `сеть`, `телефон`, `город`,
+    `адрес`) и данные без заголовка, а также листы Excel (`.xlsx`,
+    `.xlsm`). Обязательна только подсеть: строки с пустой или некорректной
+    сетью молча пропускаются, пустой код заменяется на `NET-01`, `NET-02`
+    и далее, пустые контакты сохраняются как пустая строка.
 
-    Возвращает список локаций в порядке следования строк файла. При
-    отсутствии обязательных полей `имя`/`сеть` или некорректном адресе
-    сети выбрасывает `ValueError` с номером строки.
+    Возвращает список локаций в порядке следования строк файла. Ошибки
+    чтения самого файла Excel переводятся в `ValueError`.
     """
-    text = _decode_table(Path(path))
-    delimiter = _detect_delimiter(text)
-    reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+    source = Path(path)
+    rows: Iterable[list[str]]
+    if source.suffix.lower() in _XLSX_SUFFIXES:
+        rows = _read_xlsx_rows(source)
+    else:
+        text = _decode_table(source)
+        delimiter = _detect_delimiter(text)
+        rows = csv.reader(io.StringIO(text), delimiter=delimiter)
 
     offices: list[OfficeLocation] = []
     mapping: dict[str, int] | None = None
     header_checked = False
+    taken_codes: set[str] = set()
 
-    for line_number, row in enumerate(reader, start=1):
-        if not any(cell.strip() for cell in row):
+    for row in rows:
+        cells = [_cell_text(cell) for cell in row]
+        if not any(cells):
             continue
 
         if not header_checked:
-            mapping = _header_map(row)
+            mapping = _header_map(cells)
             header_checked = True
             if mapping is not None:
                 continue
 
-        code = _row_value(row, mapping, "code", 0)
-        subnet = _row_value(row, mapping, "subnet", 1)
-        if code is None or subnet is None:
-            raise ValueError(
-                f"Строка {line_number}: не заполнены обязательные поля "
-                "«имя» и «сеть»"
-            )
-
+        raw_code = _row_value(cells, mapping, "code", 0) or ""
         try:
-            offices.append(
-                OfficeLocation(
-                    code=code,
-                    subnet=subnet,
-                    phone=_row_value(row, mapping, "phone", 2),
-                    city=_row_value(row, mapping, "city", 3),
-                    address=_row_value(row, mapping, "address", 4),
-                )
+            office = OfficeLocation(
+                code=raw_code,
+                subnet=_row_value(cells, mapping, "subnet", 1) or "",
+                phone=_row_value(cells, mapping, "phone", 2) or "",
+                city=_row_value(cells, mapping, "city", 3) or "",
+                address=_row_value(cells, mapping, "address", 4) or "",
             )
-        except ValueError as exc:
-            raise ValueError(f"Строка {line_number}: {exc}") from exc
+        except ValueError:
+            # Пустая или некорректная подсеть — строка таблицы пропускается.
+            continue
+
+        if not raw_code:
+            office.code = _auto_code(offices, taken_codes)
+        taken_codes.add(office.code)
+        offices.append(office)
 
     return offices
+
+
+def _office_row(office: OfficeLocation) -> list[str]:
+    """Собрать значения строки реестра в порядке колонок `_CSV_HEADER`."""
+    return [
+        office.code,
+        office.subnet,
+        office.phone,
+        office.city,
+        office.address,
+    ]
+
+
+def save_offices_csv(
+    offices: Sequence[OfficeLocation],
+    path: Path = OFFICES_FILE_PATH,
+) -> Path:
+    """Сохранить реестр офисов в CSV-файл для `load_offices_table`.
+
+    Файл пишется в кодировке `utf-8-sig` с разделителем `;` и заголовком
+    «имя;сеть;телефон;город;адрес», поэтому его можно открыть в Excel и
+    снова загрузить в приложение. Родительский каталог создаётся
+    автоматически, пустые контакты записываются пустыми ячейками.
+    Возвращает путь к сохранённому файлу.
+    """
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    with output_path.open("w", encoding=_CSV_ENCODING, newline="") as handle:
+        writer = csv.writer(handle, delimiter=_CSV_DELIMITER)
+        writer.writerow(_CSV_HEADER)
+        for office in offices:
+            writer.writerow(_office_row(office))
+    return output_path
+
+
+def _style_sheet(sheet: Worksheet) -> None:
+    """Оформить строку заголовков XLSX-реестра офисов.
+
+    Заголовок получает заливку, белый жирный шрифт, ширины колонок из
+    `_XLSX_COLUMN_WIDTHS`, а первая строка закрепляется, чтобы при
+    прокрутке длинного реестра названия колонок оставались видны.
+    """
+    for index, (title, width) in enumerate(
+        zip(_CSV_HEADER, _XLSX_COLUMN_WIDTHS), start=1
+    ):
+        cell = sheet.cell(row=1, column=index, value=title)
+        cell.fill = _HEADER_FILL
+        cell.font = _HEADER_FONT
+        cell.alignment = Alignment(
+            horizontal="center", vertical="center", wrap_text=True
+        )
+        sheet.column_dimensions[cell.column_letter].width = width
+    sheet.row_dimensions[1].height = 24
+    sheet.freeze_panes = "A2"
+
+
+def export_offices_xlsx(
+    path: Path,
+    offices: Sequence[OfficeLocation] | None = None,
+) -> Path:
+    """Выгрузить реестр офисов в XLSX-файл.
+
+    Если `offices` не передан, список читается из реестра, указанного в
+    пользовательских настройках (`load_user_settings().offices_file`), а
+    при отсутствии или ошибке чтения файла получается таблица только с
+    заголовком. Лист «Офисы» оформлен через `_style_sheet`: строка
+    заголовков закреплена, включён автофильтр, ширины колонок подобраны
+    под контактные данные. Возвращает путь к сохранённому файлу.
+    """
+    if offices is None:
+        registry_path = Path(
+            load_user_settings().offices_file or OFFICES_FILE_PATH
+        )
+        try:
+            offices = load_offices_table(registry_path)
+        except (OSError, ValueError):
+            offices = []
+
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = _REGISTRY_SHEET_TITLE
+    _style_sheet(sheet)
+    for row_index, office in enumerate(offices, start=2):
+        for column_index, value in enumerate(_office_row(office), start=1):
+            sheet.cell(row=row_index, column=column_index, value=value)
+    sheet.auto_filter.ref = sheet.dimensions
+    workbook.save(output_path)
+    return output_path
+
+
+def create_template_xlsx(path: Path) -> Path:
+    """Создать XLSX-шаблон реестра офисов с примером строки.
+
+    Лист «Офисы» содержит оформленный заголовок и одну строку-пример
+    (`MSK1`, `192.168.1.0/24`), показывающую допустимый формат подсети.
+    Лист «Инструкция» перечисляет правила заполнения: обязательна только
+    сеть, остальные колонки можно оставить пустыми. Возвращает путь к
+    созданному файлу; каталог создаётся автоматически.
+    """
+    output_path = Path(path)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = _REGISTRY_SHEET_TITLE
+    _style_sheet(sheet)
+    for column_index, value in enumerate(_TEMPLATE_SAMPLE_ROW, start=1):
+        cell = sheet.cell(row=2, column=column_index, value=value)
+        cell.font = _SAMPLE_FONT
+    sheet.auto_filter.ref = sheet.dimensions
+
+    notes = workbook.create_sheet(_REGISTRY_NOTES_SHEET_TITLE)
+    for row_index, text in enumerate(_TEMPLATE_NOTES, start=1):
+        notes.cell(row=row_index, column=1, value=text)
+    notes.column_dimensions["A"].width = 96
+
+    workbook.save(output_path)
+    return output_path
 
 
 def expand_office_targets(
