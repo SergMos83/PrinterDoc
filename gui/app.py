@@ -43,6 +43,7 @@ from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from dataclasses import replace
 from datetime import datetime
+from pathlib import Path
 from tkinter import TclError, messagebox, ttk
 from typing import Any
 
@@ -60,6 +61,8 @@ from config.user_settings import (
     load_user_settings,
     save_user_settings,
 )
+from connectors.collector import collect_fleet_gently
+from connectors.registry import load_offices_table
 from gui import theme
 from gui.views import (
     AnalyticsView,
@@ -82,6 +85,13 @@ _POLL_DELAY_MS: int = 120
 
 # Предел строк сырого журнала сканирования.
 _LOG_LIMIT: int = 600
+
+# Флаг тихого сбора парка без окна Tk: `PrintDoctor.exe --silent-collect`
+# запускается «Планировщиком заданий» Windows и не требует рабочего стола.
+_SILENT_COLLECT_FLAG: str = "--silent-collect"
+
+# Имя файла журнала тихого сбора в каталоге отчётов (`reports/`).
+_SILENT_COLLECT_LOG: str = "silent_collect.log"
 
 # Названия представлений и иконки панели навигации.
 _VIEW_REGISTRY: str = "Реестр принтеров"
@@ -696,6 +706,68 @@ class PrintDoctorApp(ctk.CTk):
         self.destroy()
 
 
+def _append_collect_log(path: Path, lines: list[str]) -> None:
+    """Дописать строки журнала тихого сбора в файл UTF-8.
+
+    Каталог отчётов создаётся автоматически. Ошибка записи (`OSError`) не
+    прерывает сбор: результаты уже сохранены в базу, а журнал нужен только
+    для истории запусков планировщика.
+    """
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as stream:
+            for line in lines:
+                stream.write(f"{line}\n")
+    except OSError:
+        return
+
+
+def run_silent_collect() -> int:
+    """Опросить офисы реестра без окна Tk и записать итог в журнал.
+
+    Режим включается флагом `--silent-collect` (`PrintDoctor.exe
+    --silent-collect` из «Планировщика заданий» Windows) и использует те
+    же настройки, что и интерфейс: реестр офисов читается из `offices_file`,
+    диапазон адресов и паузы между офисами — из `data/user_settings.json`,
+    результаты сохраняются в `db_path` вызовом
+    `connectors.collector.collect_fleet_gently`. Окно Tk не создаётся,
+    поэтому запуск возможен в сеансе планировщика без рабочего стола, а
+    итог дописывается в `reports/silent_collect.log`.
+
+    Возвращается код выхода процесса: `0` — сбор выполнен, `1` — реестр
+    офисов пуст или база недоступна.
+    """
+    settings = load_user_settings()
+    log_path = Path(settings.reports_dir) / _SILENT_COLLECT_LOG
+    stamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+    try:
+        init_db()
+        offices = load_offices_table(Path(settings.offices_file))
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        _append_collect_log(
+            log_path, [f"[{stamp}] Тихий сбор: ошибка — {exc}"]
+        )
+        return 1
+
+    if not offices:
+        message = (
+            f"[{stamp}] Тихий сбор: реестр офисов пуст — "
+            f"{settings.offices_file}"
+        )
+        _append_collect_log(log_path, [message])
+        return 1
+
+    results = asyncio.run(collect_fleet_gently(offices, concurrency=2))
+    online = sum(1 for result in results if result.status == "ONLINE")
+    summary = (
+        f"[{stamp}] Тихий сбор: офисов {len(offices)} · "
+        f"опрошено {len(results)} · ONLINE {online}"
+    )
+    _append_collect_log(log_path, [summary])
+    return 0
+
+
 def main() -> None:
     """Запустить десктопное приложение PrintDoctor.
 
@@ -703,7 +775,14 @@ def main() -> None:
     задач и меню «Пуск» брали иконку PrintDoctor. Если база данных не
     открылась даже по резервному пути, окно уже уничтожено, и цикл событий
     Tk не запускается — приложение завершается без traceback.
+
+    При запуске с флагом `--silent-collect` окно не создаётся: выполняется
+    тихий сбор парка (`run_silent_collect`), а его код возврата становится
+    кодом выхода процесса — это удобно для «Планировщика заданий» Windows.
     """
+    if _SILENT_COLLECT_FLAG in sys.argv[1:]:
+        raise SystemExit(run_silent_collect())
+
     _configure_taskbar_identity()
     app = PrintDoctorApp()
     if app.startup_failed:
