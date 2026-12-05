@@ -14,6 +14,12 @@
 модели (`search_manuals` с `model_hint`). Служебные токены (`1200dpi`,
 `600mm`, `2GB`) отбрасываются, одиночные упоминания — тоже.
 
+Код ошибки с точкой (`50.4000`, `30.0023`) ищется «умным каскадом»: если
+точное совпадение не найдено, `search_manuals` сокращает подгруппу
+(`50.4`, `50.40`, `30.00`), а затем ищет группу кода вместе с английским
+диагностическим словом (`"50" AND "fuser"`, `"30" AND "scanner"`), потому
+что в мануалах HP код часто записан без полной подгруппы.
+
 Индекс хранится в `APP_DIR / "data" / "manuals.db"`. Для локального файла
 журнал SQLite работает в режиме `WAL`, а на сетевом ресурсе (UNC-путь или
 подключённый диск SMB) переключается в `DELETE`, а таймаут блокировки
@@ -72,6 +78,30 @@ _MAX_SEARCH_FETCH: int = 200
 # Длина сниппета: количество токенов FTS5 и предел в символах.
 _SNIPPET_TOKENS: int = 18
 _SNIPPET_MAX_CHARS: int = 400
+
+# Запрос поиска страниц мануалов: сниппет собирает FTS5, релевантность — bm25.
+_SEARCH_SQL: str = (
+    "SELECT file_name, page_num, detected_models, "
+    f"snippet(manual_pages, 3, '[', ']', ' … ', {_SNIPPET_TOKENS}) "
+    "AS snippet, bm25(manual_pages) AS rank "
+    "FROM manual_pages WHERE manual_pages MATCH ? "
+    "ORDER BY rank LIMIT ?"
+)
+
+# Код ошибки HP с точкой (`13.0000`, `30.0023`, `50.4`): группа и подгруппа.
+_HP_ERROR_CODE_RE: re.Pattern[str] = re.compile(r"^(\d{2})\.(\d{1,6})$")
+
+# Английские диагностические ключевые слова групп кодов HP: последний шаг
+# каскада, когда точный код в мануалах не встречается.
+_ERROR_GROUP_KEYWORDS: dict[str, str] = {
+    "13": "jam",
+    "30": "scanner",
+    "41": "paper",
+    "49": "error",
+    "50": "fuser",
+    "51": "laser",
+    "52": "laser",
+}
 
 # Минимальная длина общего префикса токенов модели (`M521` ↔ `M521DN`).
 _MIN_TOKEN_PREFIX: int = 3
@@ -699,6 +729,83 @@ def _clean_snippet(text: str) -> str:
     return compact[:_SNIPPET_MAX_CHARS].rstrip() + " …"
 
 
+def _hp_error_code_parts(query: str) -> tuple[str, str] | None:
+    """Разобрать код ошибки HP вида `50.4000` на группу и подгруппу.
+
+    Возвращает пару `("50", "4000")` либо `None`, если запрос не является
+    кодом с точкой: текстовый запрос (`fuser jam`) каскадом не расширяется.
+    """
+    match = _HP_ERROR_CODE_RE.fullmatch(str(query or "").strip())
+    if match is None:
+        return None
+    return match.group(1), match.group(2)
+
+
+def _error_code_cascade(query: str) -> list[str]:
+    """Собрать расширяющиеся выражения FTS5 для кода ошибки HP.
+
+    Каскад применяется, когда точный код (`50.4000`, `30.0023`) в индексе
+    мануалов не найден.
+
+    Шаг A прогрессивно отсекает цифры подгруппы: `50.4000` → `50.4` →
+    `50.400` → `50.40`; `30.0023` → `30.002` → `30.00` → `30.0` →
+    `30.1` / `30.01` (типовые подгруппы группы). Шаг B добавляет группу
+    с английским диагностическим словом (`"50" AND "fuser"`,
+    `"30" AND "scanner"`): в мануалах HP код часто описан без точной
+    подгруппы.
+
+    Возвращает готовые выражения FTS5 в порядке расширения запроса;
+    пустой список означает, что каскад к запросу не применим.
+    """
+    parts = _hp_error_code_parts(query)
+    if parts is None:
+        return []
+
+    major, minor = parts
+    codes: list[str] = []
+    seen: set[str] = set()
+
+    def add(code: str) -> None:
+        """Добавить код в каскад без повторов."""
+        key = code.lower()
+        if key in seen:
+            return
+        seen.add(key)
+        codes.append(code)
+
+    # Шаг A: отсечение хвостовых нулей и цифр подгруппы.
+    stripped = minor.rstrip("0")
+    if stripped:
+        add(f"{major}.{stripped}")
+    for length in range(len(minor) - 1, 0, -1):
+        add(f"{major}.{minor[:length]}")
+    add(f"{major}.1")
+    add(f"{major}.01")
+
+    expressions = [
+        expression
+        for expression in (_build_match_query(code) for code in codes)
+        if expression
+    ]
+
+    # Шаг B: группа кода вместе с английским диагностическим словом.
+    keyword = _ERROR_GROUP_KEYWORDS.get(major)
+    if keyword:
+        expression = _build_match_query(f"{major} {keyword}")
+        if expression:
+            expressions.append(expression)
+    return expressions
+
+
+def _fetch_match_rows(
+    connection: sqlite3.Connection, match_expr: str, fetch_limit: int
+) -> list[sqlite3.Row]:
+    """Выполнить выражение FTS5 MATCH и вернуть строки до `fetch_limit`."""
+    return connection.execute(
+        _SEARCH_SQL, (match_expr, fetch_limit)
+    ).fetchall()
+
+
 def search_manuals(
     query: str,
     model_hint: str | None = None,
@@ -710,7 +817,12 @@ def search_manuals(
     Запрос (обычно код ошибки — `13.05`, `50.0` — либо узел — `fuser jam`)
     разбирается `_build_match_query` и ищется в FTS5-индексе, релевантность
     считает `bm25`. Если запрос пуст, поиск идёт по токенам `model_hint`
-    через `OR`: карточка принтера находит мануал даже без кода ошибки.
+    через `OR`: мануал аппарата находится даже без кода ошибки.
+
+    Если запрос похож на код HP с точкой (`50.4000`, `30.0023`) и точное
+    совпадение не дало строк, автоматически выполняется каскад
+    `_error_code_cascade`: код сокращается до `50.4` / `30.00`, а затем
+    ищется группа с английским диагностическим словом (`"50" AND "fuser"`).
 
     Мануалы, привязанные к модели аппарата (тег `detected_models` совпал с
     токенами `model_hint`), поднимаются в начало списка и помечаются
@@ -733,16 +845,17 @@ def search_manuals(
 
     hint_tokens = _model_tokens_from_hint(model_hint)
     fetch_limit = min(max(limit * 4, limit), _MAX_SEARCH_FETCH)
-    sql = (
-        "SELECT file_name, page_num, detected_models, "
-        f"snippet(manual_pages, 3, '[', ']', ' … ', {_SNIPPET_TOKENS}) "
-        "AS snippet, bm25(manual_pages) AS rank "
-        "FROM manual_pages WHERE manual_pages MATCH ? "
-        "ORDER BY rank LIMIT ?"
-    )
 
     with _LOCK, _session(resolve_db_path(db_path)) as connection:
-        rows = connection.execute(sql, (match_expr, fetch_limit)).fetchall()
+        rows = _fetch_match_rows(connection, match_expr, fetch_limit)
+        # Точный код HP в мануалах записан короче (`50.4` вместо `50.4000`),
+        # поэтому при нулевом результате запрос расширяется каскадом.
+        for expression in _error_code_cascade(query):
+            if rows:
+                break
+            if expression == match_expr:
+                continue
+            rows = _fetch_match_rows(connection, expression, fetch_limit)
 
     ranked: list[tuple[float, dict[str, Any]]] = []
     for row in rows:

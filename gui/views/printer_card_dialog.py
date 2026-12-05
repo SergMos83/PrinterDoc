@@ -26,10 +26,16 @@ borderless-полями `CTkEntry` в режиме `readonly`: их можно �
 
 Секция **«База знаний и диагностика»** связывает карточку с локальным
 индексом PDF-мануалов (`storage.manuals_db`): строка поиска предзаполняется
-кодом первой ошибки журнала, кнопка «Найти в мануалах» ищет совпадения
-(`search_manuals` с подсказкой модели аппарата) в фоновом потоке, а
-результаты показывают файл, номер страницы и сниппет с кнопкой «Открыть
-PDF» (SumatraPDF `-page N`, Adobe `/A "page=N"` либо ассоциация Windows).
+кодом первой ошибки журнала, а щелчок по строке таблицы аппаратных ошибок
+переносит её код в запрос, делает ошибку активной для промпта и сразу
+запускает поиск. Пустой запрос не ищется: список совпадений остаётся
+пустым, а `build_ai_diagnostic_prompt` получает `manual_snippets=[]`, пока
+инженер не введёт код или узел. Кнопка «Найти в мануалах» ищет совпадения
+(`search_manuals` с подсказкой модели аппарата и каскадом по коду вида
+`50.4000`) в фоновом потоке, а результаты показывают файл, номер страницы
+и сниппет с кнопкой «Открыть PDF» (SumatraPDF `-page N`, Adobe
+`/A "page=N"`, иначе браузер по умолчанию с якорем `#page=N` — Microsoft
+Edge сразу открывает нужную страницу без Adobe Acrobat).
 Кнопка **«Скопировать промпт для ИИ»** собирает инженерный промпт
 (`build_ai_diagnostic_prompt`) с паспортом, износом печки, кодом ошибки и
 найденными выдержками и кладёт его в буфер обмена. Кнопка **«Снять
@@ -318,6 +324,8 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._print_future: Future[tuple[bool, str]] | None = None
         self._export_banner: ctk.CTkFrame | None = None
         self._kb_results: list[dict[str, Any]] = []
+        # Код ошибки, выбранной в таблице журнала: он попадает в промпт ИИ.
+        self._active_error: str | None = None
         self._ip: str = ""
 
         self.title("Карточка принтера")
@@ -665,6 +673,8 @@ class PrinterCardDialog(ctk.CTkToplevel):
         scrollbar = ctk.CTkScrollbar(card, command=self._errors_tree.yview)
         scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 14), pady=(0, 12))
         self._errors_tree.configure(yscrollcommand=scrollbar.set)
+        # Щелчок по строке журнала переносит код ошибки в поиск по мануалам.
+        self._errors_tree.bind("<<TreeviewSelect>>", self._on_error_select)
 
     def _build_knowledge(self) -> None:
         """Создать блок «База знаний и диагностика».
@@ -673,7 +683,10 @@ class PrinterCardDialog(ctk.CTkToplevel):
         промпта для внешней LLM: строка запроса предзаполняется кодом
         ошибки журнала, результаты поиска показывают файл, страницу и
         сниппет с кнопкой «Открыть PDF», а кнопка «Скопировать промпт для
-        ИИ» кладёт структурированный текст в буфер обмена.
+        ИИ» кладёт структурированный текст в буфер обмена. Пустой запрос
+        не ищется: список результатов остаётся пустым, пока инженер не
+        введёт код ошибки или узел. Строка состояния одна и стоит над
+        кнопкой промпта.
         """
         card = self._card("База знаний и диагностика")
         ctk.CTkLabel(
@@ -726,12 +739,12 @@ class PrinterCardDialog(ctk.CTkToplevel):
 
         actions = ctk.CTkFrame(card, fg_color="transparent")
         actions.grid(
-            row=3,
+            row=4,
             column=0,
             columnspan=3,
             sticky="ew",
             padx=14,
-            pady=(8, 4),
+            pady=(8, 12),
         )
         ctk.CTkButton(
             actions,
@@ -745,6 +758,7 @@ class PrinterCardDialog(ctk.CTkToplevel):
             command=self._copy_ai_prompt,
         ).pack(side="left")
 
+        # Единственная строка состояния поиска идёт над кнопкой промпта.
         self._kb_status = ctk.CTkLabel(
             card,
             text="",
@@ -755,12 +769,12 @@ class PrinterCardDialog(ctk.CTkToplevel):
             wraplength=_KB_WRAP_LENGTH,
         )
         self._kb_status.grid(
-            row=4,
+            row=3,
             column=0,
             columnspan=3,
             sticky="w",
             padx=14,
-            pady=(0, 12),
+            pady=(4, 0),
         )
 
         if self._run_coroutine is None:
@@ -770,23 +784,16 @@ class PrinterCardDialog(ctk.CTkToplevel):
             )
 
     def _render_kb_results(self, results: list[dict[str, Any]]) -> None:
-        """Показать найденные страницы мануалов с кнопкой «Открыть PDF»."""
+        """Показать найденные страницы мануалов с кнопкой «Открыть PDF».
+
+        При пустом списке результатов блок очищается полностью: сообщение
+        о поиске выводит единственная строка состояния над кнопкой
+        промпта, поэтому дублирующей подписи в области результатов нет.
+        """
         for child in self._kb_results_frame.winfo_children():
             child.destroy()
         self._kb_results = list(results)
         if not results:
-            ctk.CTkLabel(
-                self._kb_results_frame,
-                text=(
-                    "Совпадений в индексе нет. Проверьте запрос или "
-                    "проиндексируйте папку manuals/ в «Настройках»."
-                ),
-                anchor="w",
-                justify="left",
-                wraplength=_KB_WRAP_LENGTH,
-                font=("Segoe UI", 10),
-                text_color=theme.TEXT_MUTED,
-            ).grid(row=0, column=0, sticky="w", pady=(0, 6))
             return
 
         for index, match in enumerate(results):
@@ -841,16 +848,44 @@ class PrinterCardDialog(ctk.CTkToplevel):
                 ),
             ).grid(row=0, column=1, rowspan=2, sticky="e", padx=10, pady=6)
 
+    def _on_error_select(self, _event: Any) -> None:
+        """Запустить поиск по мануалам для выбранной строки журнала ошибок.
+
+        Щелчок по строке таблицы аппаратных ошибок переносит её код в
+        строку запроса «Базы знаний», делает ошибку активной для кнопки
+        «Скопировать промпт для ИИ» и сразу запускает поиск по индексу
+        PDF-мануалов.
+        """
+        selection = self._errors_tree.selection()
+        if not selection:
+            return
+        values = self._errors_tree.item(selection[0], "values")
+        code = str(values[0]).strip() if values else ""
+        if not code:
+            return
+        self._active_error = code
+        self._kb_query.delete(0, "end")
+        self._kb_query.insert(0, code)
+        self._search_knowledge()
+
     def _search_knowledge(self) -> None:
-        """Найти совпадения по коду ошибки или запросу в индексе FTS5."""
+        """Найти совпадения по коду ошибки или запросу в индексе FTS5.
+
+        Поиск выполняется только по непустому запросу: при пустой строке
+        результаты очищаются, а промпт для ИИ собирается без выдержек из
+        мануалов (`manual_snippets=[]`), пока инженер не введёт код
+        ошибки или узел.
+        """
         query = self._kb_query.get().strip()
-        model_hint = self._model_text()
-        if not query and model_hint == NO_VALUE:
+        if not query:
+            self._render_kb_results([])
             self._set_kb_status(
-                "Введите код ошибки или запрос для поиска", error=True
+                "Введите код ошибки или запрос: пустой запрос по мануалам "
+                "не ищется"
             )
             return
 
+        model_hint = self._model_text()
         self._kb_search_button.configure(state="disabled")
         self._set_kb_status("Поиск по базе сервис-мануалов...")
         if self._run_coroutine is None:
@@ -903,9 +938,11 @@ class PrinterCardDialog(ctk.CTkToplevel):
         """Открыть PDF-мануал на найденной странице.
 
         SumatraPDF запускается с флагом `-page N`, Adobe Acrobat/Reader —
-        с параметром `/A "page=N"`. Если поддерживающий страницы
-        просмотрщик не установлен, файл открывается ассоциацией Windows
-        (`os.startfile`) без перехода на страницу.
+        с параметром `/A "page=N"`. Если ни одна из этих программ не
+        найдена, файл открывается браузером по умолчанию ссылкой
+        `file:///...#page=N`: Microsoft Edge и другие Chromium-браузеры
+        сразу переходят на нужную страницу, поэтому Adobe Acrobat для
+        просмотра мануала не требуется.
         """
         path = MANUALS_DIR / str(file_name)
         if not path.is_file():
@@ -914,19 +951,38 @@ class PrinterCardDialog(ctk.CTkToplevel):
             )
             return
 
-        command = _pdf_viewer_command(path, page_num)
-        if command is None:
-            self._open_file(path)
-            self._set_kb_status(f"Открыт мануал: {path.name}")
-            return
+        page = max(int(page_num), 1)
+        command = _pdf_viewer_command(path, page)
+        if command is not None:
+            try:
+                subprocess.Popen(command)
+            except OSError:
+                # Внешний просмотрщик не запустился — пробуем браузер.
+                pass
+            else:
+                self._set_kb_status(
+                    f"Открыт мануал: {path.name}, стр. {page}"
+                )
+                return
+        self._open_pdf_in_browser(path, page)
+
+    def _open_pdf_in_browser(self, path: Path, page_num: int) -> None:
+        """Открыть PDF в браузере по умолчанию сразу на нужной странице.
+
+        Ссылка `file:///.../manual.pdf#page=N` поддерживается Microsoft
+        Edge и остальными Chromium-браузерами: они переходят на страницу
+        `N` без SumatraPDF и Adobe Acrobat.
+        """
+        page = max(int(page_num), 1)
+        uri = f"{path.resolve().as_uri()}#page={page}"
         try:
-            subprocess.Popen(command)
-        except OSError:
-            self._open_file(path)
+            webbrowser.open(uri)
+        except (OSError, webbrowser.Error) as exc:
+            self._set_kb_status(
+                f"Не удалось открыть PDF: {exc}", error=True
+            )
             return
-        self._set_kb_status(
-            f"Открыт мануал: {path.name}, стр. {max(int(page_num), 1)}"
-        )
+        self._set_kb_status(f"Открыт мануал: {path.name}, стр. {page}")
 
     def _copy_ai_prompt(self) -> None:
         """Собрать промпт для внешней LLM и скопировать его в буфер.
@@ -955,7 +1011,14 @@ class PrinterCardDialog(ctk.CTkToplevel):
         )
 
     def _primary_error(self) -> tuple[str | None, str | None]:
-        """Вернуть код и расшифровку первой аппаратной ошибки журнала."""
+        """Вернуть код и расшифровку активной аппаратной ошибки.
+
+        Активной считается ошибка, выбранная щелчком в таблице журнала
+        (`_active_error`); если строка не выбрана, берётся первая ошибка
+        журнала, затем — введённый вручную запрос из «Базы знаний».
+        """
+        if self._active_error:
+            return self._active_error, resolve_error_code(self._active_error)
         for event in self._events:
             if not isinstance(event, dict):
                 continue
@@ -1147,9 +1210,15 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._fill_errors()
         self._notes_box.delete("1.0", "end")
         self._notes_box.insert("1.0", str(self._device.get("notes") or ""))
+        # Пустой журнал ошибок не запускает поиск: строка запроса остаётся
+        # пустой, результаты очищены, а промпт ИИ собирается без выдержек
+        # из мануалов (`manual_snippets=[]`).
         self._kb_query.delete(0, "end")
-        self._kb_query.insert(0, self._initial_query())
-        if self._run_coroutine is not None and self._kb_query.get().strip():
+        initial_query = self._initial_query()
+        if initial_query:
+            self._kb_query.insert(0, initial_query)
+        self._render_kb_results([])
+        if self._run_coroutine is not None and initial_query:
             self._search_knowledge()
 
     def _model_text(self) -> str:
