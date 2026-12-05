@@ -4,9 +4,16 @@
 Модуль содержит `RegistryView` — главную страницу приложения: четыре
 KPI-карточки (`Всего устройств`, `Онлайн`, `Требуют ТО / Ошибки`,
 `Офлайн / Архив`), панель действий («Обновить базу», «Экспорт в Excel»,
-живой поиск и фильтры) и сортируемую таблицу `ttk.Treeview` с колонками
-статуса, филиала, модели, IP/серийного номера, пробега с дельтой, ошибок
-на 1 000 страниц, ресурса печки и заметки инженера.
+«Удалить», живой поиск и фильтры) и сортируемую таблицу `ttk.Treeview`
+с колонками статуса, филиала, модели, IP/серийного номера, пробега с
+дельтой, ошибок на 1 000 страниц, ресурса печки и заметки инженера.
+
+Рядом с кнопкой «Обновить базу» находится компактный индикатор состояния
+задачи (полоса прогресса и подпись `Готово` / `Опрос: X / Y`): щелчок по
+нему открывает журнал сканирования, а прогресс обновляется из
+`gui.app.PrintDoctorApp`. Кнопка «Удалить» удаляет выбранный аппарат из
+SQLite (`devices`, `snapshots`, `device_events`) после подтверждения
+`tkinter.messagebox.askyesno` и перечитывает таблицу с KPI-счётчиками.
 
 Кнопка «Обновить базу» опрашивает только активные неархивные адреса
 `last_ip` из SQLite (`storage.db.list_devices`) без перебора подсетей:
@@ -23,7 +30,7 @@ import sqlite3
 from datetime import datetime
 from ipaddress import IPv4Address
 from pathlib import Path
-from tkinter import StringVar, ttk
+from tkinter import StringVar, messagebox, ttk
 from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
@@ -41,6 +48,7 @@ from gui import theme
 from gui.views.export_dialog import ExportSuccessDialog
 from storage.db import (
     DbSaveSummary,
+    delete_device,
     get_period_analytics,
     list_devices,
     save_scan_results,
@@ -255,15 +263,15 @@ class RegistryView(ctk.CTkFrame):
             self._kpi_values[key] = value
 
     def _build_actions(self) -> None:
-        """Создать панель действий: обновление, экспорт, поиск и фильтры."""
+        """Создать панель действий: обновление, индикатор, экспорт и удаление."""
         bar = ctk.CTkFrame(self, fg_color=theme.SURFACE, corner_radius=10)
         bar.grid(row=1, column=0, sticky="ew", pady=(0, 10))
-        bar.grid_columnconfigure(3, weight=1)
+        bar.grid_columnconfigure(5, weight=1)
 
         self._update_button = ctk.CTkButton(
             bar,
             text="Обновить базу",
-            width=180,
+            width=160,
             height=34,
             fg_color=theme.ACCENT,
             hover_color=theme.ACCENT_HOVER,
@@ -272,17 +280,56 @@ class RegistryView(ctk.CTkFrame):
         )
         self._update_button.grid(row=0, column=0, padx=(12, 8), pady=10)
 
+        # Компактный индикатор состояния задачи в заголовке панели действий:
+        # щелчок по полосе или подписи открывает журнал сканирования.
+        indicator = ctk.CTkFrame(bar, fg_color="transparent")
+        indicator.grid(row=0, column=1, padx=(0, 10), pady=10)
+        self._task_progress = ctk.CTkProgressBar(
+            indicator,
+            width=90,
+            height=8,
+            corner_radius=4,
+            fg_color=theme.SURFACE_ALT,
+            progress_color=theme.ACCENT,
+            cursor="hand2",
+        )
+        self._task_progress.pack(side="left", padx=(0, 6))
+        self._task_progress.set(0)
+        self._task_progress.bind("<Button-1>", lambda _event: self._open_log())
+        self._task_label = ctk.CTkLabel(
+            indicator,
+            text="Готово",
+            anchor="w",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+            cursor="hand2",
+        )
+        self._task_label.pack(side="left")
+        self._task_label.bind("<Button-1>", lambda _event: self._open_log())
+
         self._export_button = ctk.CTkButton(
             bar,
             text="Экспорт в Excel",
-            width=180,
+            width=160,
             height=34,
             fg_color=theme.SURFACE_ALT,
             hover_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
             command=self._export_excel,
         )
-        self._export_button.grid(row=0, column=1, padx=(0, 8), pady=10)
+        self._export_button.grid(row=0, column=2, padx=(0, 8), pady=10)
+
+        self._delete_button = ctk.CTkButton(
+            bar,
+            text="Удалить",
+            width=110,
+            height=34,
+            fg_color=theme.DANGER,
+            hover_color=theme.BORDER,
+            text_color=theme.ON_ACCENT,
+            command=self._on_delete_clicked,
+        )
+        self._delete_button.grid(row=0, column=3, padx=(0, 8), pady=10)
 
         ctk.CTkLabel(
             bar,
@@ -290,7 +337,7 @@ class RegistryView(ctk.CTkFrame):
             anchor="w",
             font=("Segoe UI", 11),
             text_color=theme.TEXT_MUTED,
-        ).grid(row=0, column=2, padx=(8, 4), pady=10)
+        ).grid(row=0, column=4, padx=(8, 4), pady=10)
 
         self._search_entry = ctk.CTkEntry(
             bar,
@@ -300,7 +347,7 @@ class RegistryView(ctk.CTkFrame):
             fg_color=theme.BACKGROUND,
             border_color=theme.BORDER,
         )
-        self._search_entry.grid(row=0, column=3, sticky="ew", padx=(0, 8))
+        self._search_entry.grid(row=0, column=5, sticky="ew", padx=(0, 8))
 
         self._filter_switch = ctk.CTkSegmentedButton(
             bar,
@@ -313,7 +360,7 @@ class RegistryView(ctk.CTkFrame):
             unselected_hover_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
         )
-        self._filter_switch.grid(row=0, column=4, padx=(0, 12), pady=10)
+        self._filter_switch.grid(row=0, column=6, padx=(0, 12), pady=10)
         self._filter_switch.set(_FILTER_ALL)
 
         self._summary_label = ctk.CTkLabel(
@@ -324,6 +371,24 @@ class RegistryView(ctk.CTkFrame):
             text_color=theme.TEXT_MUTED,
         )
         self._summary_label.grid(row=3, column=0, sticky="w", pady=(6, 0))
+
+    def set_task_status(
+        self,
+        text: str,
+        color: tuple[str, str] | None = None,
+    ) -> None:
+        """Показать состояние фоновой задачи рядом с «Обновить базу»."""
+        self._task_label.configure(
+            text=text, text_color=color or theme.TEXT_MUTED
+        )
+
+    def set_task_progress(self, value: float) -> None:
+        """Обновить компактную полосу прогресса в панели действий."""
+        self._task_progress.set(min(max(float(value), 0.0), 1.0))
+
+    def _open_log(self) -> None:
+        """Открыть журнал сканирования щелчком по индикатору состояния."""
+        self._app.open_log_dialog()
 
     def _build_table(self) -> None:
         """Создать сортируемую таблицу устройств с полосой прокрутки."""
@@ -672,6 +737,61 @@ class RegistryView(ctk.CTkFrame):
     def _open_card(self, device_key: str) -> None:
         """Открыть карточку устройства по ключу из таблицы реестра."""
         self._app.open_printer_card(device_key=device_key)
+
+    def _on_delete_clicked(self) -> None:
+        """Удалить выбранный аппарат из базы после подтверждения."""
+        selection = self._tree.selection()
+        if not selection:
+            self._app.set_status("Выберите устройство для удаления")
+            return
+
+        device_key = str(selection[0])
+        device = next(
+            (
+                item
+                for item in self._devices
+                if str(item.get("device_key")) == device_key
+            ),
+            None,
+        )
+        label = self._device_label(device)
+        confirmed = messagebox.askyesno(
+            "Удаление устройства",
+            f"Удалить «{label}» из базы?\n\n"
+            "Вместе с аппаратом удаляются его снимки и журнал ошибок. "
+            "Действие необратимо.",
+            parent=self,
+        )
+        if not confirmed:
+            return
+
+        try:
+            deleted = delete_device(device_key)
+        except (OSError, sqlite3.Error) as exc:
+            self._app.set_status(f"Удаление: {exc}", error=True)
+            return
+
+        if not deleted:
+            self._app.set_status("Устройство не найдено в базе", error=True)
+            return
+
+        self.refresh()
+        self._app.database_changed(origin=self)
+        self._app.log_line(f"Удалено устройство: {label}")
+        self._app.set_status(f"Удалено: {label}")
+
+    @staticmethod
+    def _device_label(device: dict[str, Any] | None) -> str:
+        """Собрать подпись аппарата для диалога подтверждения удаления."""
+        if device is None:
+            return "выбранное устройство"
+        parts = [
+            str(device.get("last_office_code") or "").strip(),
+            str(device.get("model") or "").strip(),
+            str(device.get("last_ip") or "").strip(),
+        ]
+        text = " · ".join(part for part in parts if part)
+        return text or "выбранное устройство"
 
     def _on_update_clicked(self) -> None:
         """Запустить опрос активных адресов базы либо остановить текущий."""

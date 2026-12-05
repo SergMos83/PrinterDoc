@@ -1465,7 +1465,10 @@ def get_period_analytics(
     Возвращает словарь с ключами `devices` (полная статистика по каждому
     аппарату), `top_usage` (до пяти аппаратов с наибольшим приростом
     страниц) и `top_errors` (до пяти аппаратов с наибольшим числом
-    аппаратных ошибок, без кодов `10.xxxx` и `41.03`).
+    аппаратных ошибок, без кодов `10.xxxx` и `41.03`). В выборки «Топ-5»
+    попадают только аппараты с известной моделью: записи с пустым или
+    отсутствующим `devices.model` в блоках лидеров не учитываются, иначе
+    строку рейтинга невозможно подписать моделью.
     """
     lower, upper, previous_only = _resolve_period_bounds(
         days, date_from, date_to
@@ -1598,7 +1601,9 @@ def get_period_analytics(
     usage = [
         item
         for item in devices
-        if isinstance(item["page_delta"], int) and item["page_delta"] > 0
+        if isinstance(item["page_delta"], int)
+        and item["page_delta"] > 0
+        and _text_or_none(item.get("model")) is not None
     ]
     usage.sort(key=lambda item: int(item["page_delta"]), reverse=True)
 
@@ -1606,6 +1611,7 @@ def get_period_analytics(
         item
         for item in devices
         if int(item["hardware_errors_count"]) > 0
+        and _text_or_none(item.get("model")) is not None
     ]
     errors.sort(
         key=lambda item: int(item["hardware_errors_count"]), reverse=True

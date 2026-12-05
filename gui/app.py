@@ -11,9 +11,13 @@
 * «Аналитика и Отчёты» (`AnalyticsView`);
 * «Настройки» (`SettingsView`).
 
-Внизу окна расположена компактная кликабельная строка состояния с текущей
-задачей и прогрессом: щелчок открывает лёгкий диалог `ScanLogDialog` с
-сырым журналом последнего сканирования.
+Во время фоновых операций прогресс показывается не в отдельной нижней
+строке, а компактными индикаторами в заголовках карточек: полоса и
+подпись `Готово` / `Опрос: X / Y` в «Корпоративном поиске» (`ScannerView`)
+и рядом с кнопкой «Обновить базу» (`RegistryView`). Щелчок левой кнопкой
+мыши по любому из этих индикаторов открывает лёгкий диалог
+`ScanLogDialog` с сырым журналом последнего сканирования (он же доступен
+кнопкой «Журнал сканирования» в боковой панели).
 
 Все сетевые операции выполняются в отдельном потоке с циклом `asyncio`.
 Отмена глобальная: `threading.Event` общий для всех режимов, поэтому любая
@@ -172,6 +176,8 @@ class PrintDoctorApp(ctk.CTk):
         self._log_lines: list[str] = []
         self._log_dialog: ScanLogDialog | None = None
         self._current_view: str = _VIEW_REGISTRY
+        self._status_text: str = "Готово"
+        self._status_color: tuple[str, str] = theme.TEXT_MUTED
 
         self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
 
@@ -186,7 +192,7 @@ class PrintDoctorApp(ctk.CTk):
         return self._task_running
 
     def _build_layout(self) -> None:
-        """Собрать боковую панель, область представлений и строку статуса."""
+        """Собрать боковую панель и область представлений."""
         self.grid_columnconfigure(1, weight=1)
         self.grid_rowconfigure(0, weight=1)
 
@@ -197,7 +203,6 @@ class PrintDoctorApp(ctk.CTk):
         self._content.grid_rowconfigure(0, weight=1)
         self._content.grid_columnconfigure(0, weight=1)
 
-        self._build_status_bar()
         self._build_views()
         self.show_view(_VIEW_REGISTRY)
         self.set_status("Готово")
@@ -285,43 +290,6 @@ class PrintDoctorApp(ctk.CTk):
             view.grid(row=0, column=0, sticky="nsew")
             view.grid_remove()
 
-    def _build_status_bar(self) -> None:
-        """Создать компактную кликабельную строку состояния внизу окна."""
-        bar = ctk.CTkFrame(self, fg_color=theme.SURFACE, corner_radius=0)
-        bar.grid(row=1, column=0, columnspan=2, sticky="ew")
-        bar.grid_columnconfigure(0, weight=1)
-
-        self._status_button = ctk.CTkButton(
-            bar,
-            text="Готово",
-            anchor="w",
-            height=28,
-            corner_radius=6,
-            fg_color="transparent",
-            hover_color=theme.BORDER,
-            text_color=theme.TEXT_MUTED,
-            font=("Segoe UI", 11),
-            command=self.open_log_dialog,
-        )
-        self._status_button.grid(row=0, column=0, sticky="ew", padx=10, pady=5)
-        self._status_progress = ctk.CTkProgressBar(
-            bar,
-            width=200,
-            height=6,
-            corner_radius=3,
-            fg_color=theme.SURFACE_ALT,
-            progress_color=theme.ACCENT,
-        )
-        self._status_progress.grid(row=0, column=1, padx=(0, 12))
-        self._status_progress.set(0)
-        ctk.CTkLabel(
-            bar,
-            text="Журнал сканирования →",
-            anchor="e",
-            font=("Segoe UI", 10),
-            text_color=theme.TEXT_MUTED,
-        ).grid(row=0, column=2, sticky="e", padx=12)
-
     def _refresh_nav(self) -> None:
         """Подсветить кнопку активного раздела боковой панели."""
         for name, button in self._nav_buttons.items():
@@ -350,17 +318,38 @@ class PrintDoctorApp(ctk.CTk):
             refresh()
 
     def set_status(self, text: str, error: bool = False) -> None:
-        """Обновить текст кликабельной строки состояния."""
-        color = (
+        """Обновить состояние задачи в заголовках карточек представлений."""
+        self._status_text = text
+        self._status_color = (
             theme.status_colors("OFFLINE")["text"]
             if error
             else theme.TEXT_MUTED
         )
-        self._status_button.configure(text=text, text_color=color)
+        self._paint_status()
+
+    def _paint_status(self) -> None:
+        """Передать текст и цвет состояния всем индикаторам представлений."""
+        for view in self._status_views():
+            update = getattr(view, "set_task_status", None)
+            if callable(update):
+                update(self._status_text, self._status_color)
+
+    def _status_views(self) -> tuple[Any, ...]:
+        """Вернуть представления с компактным индикатором состояния."""
+        views: list[Any] = []
+        for name in ("_scanner", "_registry"):
+            view = getattr(self, name, None)
+            if view is not None:
+                views.append(view)
+        return tuple(views)
 
     def set_progress(self, value: float) -> None:
-        """Обновить полосу прогресса текущей задачи в строке состояния."""
-        self._status_progress.set(min(max(float(value), 0.0), 1.0))
+        """Обновить полосы прогресса в заголовках карточек представлений."""
+        normalized = min(max(float(value), 0.0), 1.0)
+        for view in self._status_views():
+            update = getattr(view, "set_task_progress", None)
+            if callable(update):
+                update(normalized)
 
     def log_line(self, text: str) -> None:
         """Добавить строку в сырой журнал последнего сканирования."""
@@ -387,11 +376,10 @@ class PrintDoctorApp(ctk.CTk):
         self._cancel_event.clear()
         self._task_running = True
         self.set_status(text)
+        self._status_color = theme.status_colors("WARNING")["text"]
+        self._paint_status()
         self.set_progress(0.0)
         self.log_line(text)
-        self._status_button.configure(
-            text_color=theme.status_colors("WARNING")["text"]
-        )
         return self._cancel_event
 
     def end_task(self, text: str) -> None:
@@ -400,7 +388,6 @@ class PrintDoctorApp(ctk.CTk):
         self.set_status(text)
         self.set_progress(1.0)
         self.log_line(text)
-        self._status_button.configure(text_color=theme.TEXT_MUTED)
 
     def open_printer_card(
         self,

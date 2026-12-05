@@ -15,7 +15,10 @@
 
 Во время работы кнопка запуска превращается в «Остановить» и использует
 общий `threading.Event` приложения, поэтому сканирование можно прервать,
-сохранив уже собранные результаты.
+сохранив уже собранные результаты. В правой части заголовка карточки
+«Корпоративный поиск» показан компактный индикатор задачи — полоса
+прогресса и подпись `Готово` / `Опрос: X / Y`; щелчок по ним открывает
+журнал сканирования (`PrintDoctorApp.open_log_dialog`).
 """
 
 from __future__ import annotations
@@ -202,20 +205,45 @@ class ScannerView(ctk.CTkFrame):
         card.grid(row=0, column=0, sticky="ew", pady=(0, 10))
         card.grid_columnconfigure(3, weight=1)
 
+        header = ctk.CTkFrame(card, fg_color="transparent")
+        header.grid(
+            row=0, column=0, columnspan=5, sticky="ew", padx=14, pady=(10, 6)
+        )
+        header.grid_columnconfigure(1, weight=1)
+
         ctk.CTkLabel(
-            card,
+            header,
             text=_MODE_CORPORATE,
             anchor="w",
             font=("Segoe UI", 13, "bold"),
             text_color=theme.TEXT_PRIMARY,
-        ).grid(
-            row=0,
-            column=0,
-            columnspan=5,
-            sticky="w",
-            padx=14,
-            pady=(10, 6),
+        ).grid(row=0, column=0, sticky="w")
+
+        # Компактный индикатор состояния задачи в правой части заголовка:
+        # щелчок по полосе или подписи открывает журнал сканирования.
+        self._task_progress = ctk.CTkProgressBar(
+            header,
+            width=120,
+            height=8,
+            corner_radius=4,
+            fg_color=theme.SURFACE_ALT,
+            progress_color=theme.ACCENT,
+            cursor="hand2",
         )
+        self._task_progress.grid(row=0, column=1, sticky="e", padx=(8, 8))
+        self._task_progress.set(0)
+        self._task_progress.bind("<Button-1>", lambda _event: self._open_log())
+
+        self._task_label = ctk.CTkLabel(
+            header,
+            text="Готово",
+            anchor="e",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+            cursor="hand2",
+        )
+        self._task_label.grid(row=0, column=2, sticky="e")
+        self._task_label.bind("<Button-1>", lambda _event: self._open_log())
 
         self._office_select = OfficeMultiSelect(card, offices=[], width=250)
         self._office_select.grid(row=1, column=0, padx=(14, 8), pady=(0, 12))
@@ -603,7 +631,7 @@ class ScannerView(ctk.CTkFrame):
             self._results[result.target.ip] = result
             self._app.log_line(f"{result.target.ip}: {result.status}")
         self._render_results()
-        self._app.set_status(f"{self._mode}: {done} из {total}")
+        self._app.set_status(f"Опрос: {done} из {total}")
         self._app.set_progress(done / max(total, 1))
 
     def _on_scan_done(
@@ -676,6 +704,24 @@ class ScannerView(ctk.CTkFrame):
     def apply_theme(self) -> None:
         """Обновить цвета тегов таблицы после смены темы оформления."""
         self._apply_theme()
+
+    def set_task_status(
+        self,
+        text: str,
+        color: tuple[str, str] | None = None,
+    ) -> None:
+        """Показать состояние фоновой задачи в заголовке «Корпоративный поиск»."""
+        self._task_label.configure(
+            text=text, text_color=color or theme.TEXT_MUTED
+        )
+
+    def set_task_progress(self, value: float) -> None:
+        """Обновить компактную полосу прогресса в заголовке карточки."""
+        self._task_progress.set(min(max(float(value), 0.0), 1.0))
+
+    def _open_log(self) -> None:
+        """Открыть журнал сканирования щелчком по индикатору состояния."""
+        self._app.open_log_dialog()
 
     def _render_results(self) -> None:
         """Перерисовать таблицу результатов в порядке возрастания адресов."""

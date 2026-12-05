@@ -13,8 +13,9 @@
   период» с полосой категорий «Замятия / Печка / Сканер-Лазер»;
 * «Светофор здоровья филиалов» — сводная полоса и переключаемая таблица
   филиалов (`Красный` / `Жёлтый` / `Зелёный`);
-* два блока горизонтальных полос — «Лидеры печати» и «Лидеры
-  поломкогенерации» (Топ-5 и строка «Остальные»).
+* два блока горизонтальных полос — «Лидеры печати» и «Лидеры по
+  ошибкам» (Топ-5 и строка «Остальные»); аппараты без распознанной
+  модели в расчёт «Топ-5» не попадают.
 
 Второй уровень — сортируемая таблица износа и нагрузки парка за период:
 филиал, модель, пробег за период, средний дневной пробег, нагрузка,
@@ -254,10 +255,16 @@ class AnalyticsView(ctk.CTkFrame):
         self._status.grid(row=2, column=0, sticky="w", pady=(6, 0))
 
     def _build_toolbar(self) -> None:
-        """Создать панель периода, произвольного диапазона и экспорта."""
+        """Создать панель периода, произвольного диапазона и экспорта.
+
+        Пресеты периода, поля дат `С:` / `По:` и кнопка «Применить»
+        собраны слева плотной группой: растягивается только пустая
+        колонка-распорка, поэтому второе поле даты не уезжает к правому
+        краю окна.
+        """
         bar = ctk.CTkFrame(self, fg_color=theme.SURFACE, corner_radius=10)
         bar.grid(row=0, column=0, sticky="ew", pady=(0, 10))
-        bar.grid_columnconfigure(3, weight=1)
+        bar.grid_columnconfigure(2, weight=1)
 
         self._period_switch = ctk.CTkSegmentedButton(
             bar,
@@ -270,49 +277,53 @@ class AnalyticsView(ctk.CTkFrame):
             unselected_hover_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
         )
-        self._period_switch.grid(row=0, column=0, padx=(12, 10), pady=10)
+        self._period_switch.grid(row=0, column=0, padx=(12, 8), pady=10)
         self._period_switch.set(_PERIOD_PRESETS[1][0])
 
+        dates = ctk.CTkFrame(bar, fg_color="transparent")
+        dates.grid(row=0, column=1, sticky="w", pady=10)
+
         ctk.CTkLabel(
-            bar,
+            dates,
             text="С:",
             anchor="w",
             font=("Segoe UI", 11),
             text_color=theme.TEXT_MUTED,
-        ).grid(row=0, column=1, padx=(0, 4), pady=10)
+        ).pack(side="left", padx=(0, 4))
         ctk.CTkEntry(
-            bar,
+            dates,
             textvariable=self._date_from_var,
-            width=110,
+            width=104,
             height=32,
             fg_color=theme.BACKGROUND,
             border_color=theme.BORDER,
-        ).grid(row=0, column=2, padx=(0, 4), pady=10)
+        ).pack(side="left", padx=(0, 6))
         ctk.CTkLabel(
-            bar,
+            dates,
             text="По:",
             anchor="w",
             font=("Segoe UI", 11),
             text_color=theme.TEXT_MUTED,
-        ).grid(row=0, column=3, sticky="w", padx=(0, 4), pady=10)
+        ).pack(side="left", padx=(0, 4))
         ctk.CTkEntry(
-            bar,
+            dates,
             textvariable=self._date_to_var,
-            width=110,
+            width=104,
             height=32,
             fg_color=theme.BACKGROUND,
             border_color=theme.BORDER,
-        ).grid(row=0, column=4, padx=(0, 6), pady=10)
+        ).pack(side="left", padx=(0, 6))
         ctk.CTkButton(
-            bar,
+            dates,
             text="Применить",
-            width=130,
+            width=120,
             height=32,
             fg_color=theme.ACCENT,
             hover_color=theme.ACCENT_HOVER,
             text_color=theme.ON_ACCENT,
             command=self._apply_custom_range,
-        ).grid(row=0, column=5, padx=(0, 10), pady=10)
+        ).pack(side="left")
+
         ctk.CTkButton(
             bar,
             text="Экспорт в Excel",
@@ -322,7 +333,7 @@ class AnalyticsView(ctk.CTkFrame):
             hover_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
             command=self._export_excel,
-        ).grid(row=0, column=6, padx=(0, 12), pady=10)
+        ).grid(row=0, column=3, padx=(0, 12), pady=10)
 
     def _build_summary_cards(self) -> None:
         """Создать две сводные карточки 50/50 с пропорциональными полосами."""
@@ -470,7 +481,7 @@ class AnalyticsView(ctk.CTkFrame):
         self._error_leaders = self._build_leader_card(
             row,
             1,
-            "Лидеры поломкогенерации (Топ-5 + Остальные)",
+            "Лидеры по ошибкам (Топ-5 + Остальные)",
             "Аппаратные ошибки без кодов 10.xxxx и 41.03",
         )
 
@@ -777,12 +788,22 @@ class AnalyticsView(ctk.CTkFrame):
             )
 
     def _fill_leaders(self) -> None:
-        """Заполнить блоки «Лидеры печати» и «Лидеры поломкогенерации»."""
+        """Заполнить блоки «Лидеры печати» и «Лидеры по ошибкам»."""
         self._fill_leader_block(self._usage_leaders, "usage")
         self._fill_leader_block(self._error_leaders, "errors")
 
+    @staticmethod
+    def _has_model(device: dict[str, Any]) -> bool:
+        """Проверить, что модель аппарата известна для расчёта «Топ-5»."""
+        return bool(str(device.get("model") or "").strip())
+
     def _fill_leader_block(self, container: ctk.CTkFrame, kind: str) -> None:
-        """Перерисовать блок горизонтальных полос «Топ-5 + Остальные»."""
+        """Перерисовать блок горизонтальных полос «Топ-5 + Остальные».
+
+        Аппараты с пустой или неизвестной моделью в расчёт блока не
+        попадают: их нельзя корректно подписать в легенде «Топ-5», а
+        агрегат «Остальные» остаётся согласован с выборкой лидеров.
+        """
         for child in container.winfo_children():
             child.destroy()
 
@@ -792,7 +813,11 @@ class AnalyticsView(ctk.CTkFrame):
         accent = theme.ACCENT if is_usage else theme.DANGER
         leaders = list(self._data.get(key) or [])
 
-        devices = list(self._data.get("devices") or [])
+        devices = [
+            device
+            for device in self._data.get("devices") or []
+            if self._has_model(device)
+        ]
         total = 0
         affected = 0
         for device in devices:
