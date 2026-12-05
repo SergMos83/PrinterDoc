@@ -586,6 +586,7 @@ class PrintDoctorApp(ctk.CTk):
             snapshot=snapshot,
             events=events,
             submit_coroutine=self.submit_coroutine,
+            run_coroutine=self.run_coroutine,
             on_changed=self._on_card_changed,
         )
 

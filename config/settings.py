@@ -54,7 +54,7 @@ RESOURCE_DIR: Path = _detect_resource_dir(APP_DIR)
 # подписях диалогов и футере страницы «Настройки», чтобы брендинг правился
 # в одном месте.
 APP_NAME: str = "PrintDoctor"
-APP_VERSION: str = "1.0.0"
+APP_VERSION: str = "1.1.0"
 
 # Таймаут HTTP-запросов к встроенному веб-серверу (EWS) принтера, секунды
 EWS_TIMEOUT: int = 10

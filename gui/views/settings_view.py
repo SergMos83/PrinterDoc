@@ -14,12 +14,22 @@
   `ScannerView` сразу видит новые офисы;
 * поля паузы между офисами и таймаута быстрой проверки стенда;
 * кнопка импорта `offices.csv` (копирует выбранный файл в каталог
-  данных и перечитывает реестр офисов).
+  данных и перечитывает реестр офисов);
+* блок **«База Service Manuals»** — количество проиндексированных PDF и
+  страниц (`storage.manuals_db.get_manuals_stats`), путь к папке
+  `manuals/` рядом с `.exe`, файл индекса SQLite FTS5 и кнопки
+  «Проиндексировать папку manuals/» / «Открыть папку manuals/».
+  Индексация PDF идёт в фоновом потоке (`asyncio.to_thread` через
+  `app.run_coroutine`), поэтому интерфейс не замирает: прогресс каждого
+  файла показывается полосой и подписью, а результат — счётчиками.
 """
 
 from __future__ import annotations
 
+import asyncio
+import os
 import shutil
+import sqlite3
 from dataclasses import replace
 from pathlib import Path
 from tkinter import StringVar, filedialog, messagebox
@@ -27,7 +37,12 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
-from config.settings import APP_NAME, APP_VERSION
+from config.settings import (
+    APP_NAME,
+    APP_VERSION,
+    MANUALS_DB_PATH,
+    MANUALS_DIR,
+)
 from config.user_settings import (
     THEME_DARK,
     THEME_LABELS,
@@ -39,6 +54,7 @@ from config.user_settings import (
 )
 from gui import theme
 from gui.views.network_registry_dialog import NetworkRegistryDialog
+from storage.manuals_db import get_manuals_stats, index_manuals_dir
 
 if TYPE_CHECKING:
     from gui.app import PrintDoctorApp
@@ -46,6 +62,19 @@ if TYPE_CHECKING:
 # Ширина колонки подписей и высота полей ввода.
 _LABEL_WIDTH: int = 260
 _ENTRY_HEIGHT: int = 32
+
+# Период опроса прогресса индексации мануалов из главного потока, мс.
+_INDEX_POLL_MS: int = 150
+
+# Подпись кнопки запуска индексации (меняется на время работы).
+_INDEX_BUTTON_TEXT: str = "Проиндексировать папку manuals/"
+
+
+def _format_count(value: Any) -> str:
+    """Отформатировать счётчик с пробелами между тысячами."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return "0"
+    return f"{value:,}".replace(",", " ")
 
 # Подписи переключателя темы.
 _THEME_VALUES: tuple[str, ...] = (
@@ -76,7 +105,7 @@ def _parse_float(value: str, title: str) -> float:
 
 
 class SettingsView(ctk.CTkFrame):
-    """Настройки приложения: тема, пути к данным и параметры опроса."""
+    """Настройки приложения: тема, данные, мануалы и параметры опроса."""
 
     def __init__(self, master: Any, app: PrintDoctorApp) -> None:
         """Создать страницу настроек и заполнить поля текущими значениями."""
@@ -85,22 +114,33 @@ class SettingsView(ctk.CTkFrame):
         self._settings = load_user_settings()
         self._vars: dict[str, StringVar] = {}
         self._network_dialog: NetworkRegistryDialog | None = None
+        self._indexing: bool = False
+        self._index_progress: tuple[int, int, str] | None = None
+
+        # Карточки страницы прокручиваются: после добавления блока
+        # «База Service Manuals» четыре секции не помещаются в окно
+        # минимального размера целиком.
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(0, weight=1)
+        self._scroll = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        self._scroll.grid(row=0, column=0, sticky="nsew")
 
         self._build()
         self._fill(self._settings)
 
     def _build(self) -> None:
-        """Собрать карточки оформления, данных и параметров опроса."""
-        self.grid_columnconfigure(0, weight=1)
+        """Собрать карточки оформления, данных, мануалов и опроса."""
+        self._scroll.grid_columnconfigure(0, weight=1)
 
         self._build_theme_card()
         self._build_paths_card()
+        self._build_manuals_card()
         self._build_probe_card()
         self._build_footer()
 
     def _card(self, row: int, title: str) -> ctk.CTkFrame:
         """Создать карточку-секцию настроек с заголовком."""
-        card = ctk.CTkFrame(self, fg_color=theme.SURFACE, corner_radius=10)
+        card = ctk.CTkFrame(self._scroll, fg_color=theme.SURFACE, corner_radius=10)
         card.grid(row=row, column=0, sticky="ew", pady=(0, 10))
         card.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(
@@ -219,9 +259,143 @@ class SettingsView(ctk.CTkFrame):
             command=self._import_offices,
         ).pack(side="left", padx=(8, 0))
 
+    def _build_manuals_card(self) -> None:
+        """Создать блок «База Service Manuals»: статистика и индексация.
+
+        Карточка показывает размеры локального FTS5-индекса
+        (`get_manuals_stats`), папку `manuals/` рядом с `.exe`, файл
+        индекса в `data/` и запускает постраничное индексирование PDF в
+        фоновом потоке. Прогресс каждого файла обновляется опросом
+        `after`, поэтому главный поток Tk не блокируется чтением PDF.
+        """
+        card = self._card(2, "База Service Manuals")
+
+        ctk.CTkLabel(
+            card,
+            text="Проиндексировано:",
+            anchor="w",
+            width=_LABEL_WIDTH,
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+        ).grid(row=1, column=0, sticky="w", padx=(14, 8), pady=3)
+        self._manuals_stats_label = ctk.CTkLabel(
+            card,
+            text="Индекс ещё не создан — запустите индексацию",
+            anchor="w",
+            font=("Segoe UI", 11, "bold"),
+            text_color=theme.TEXT_PRIMARY,
+        )
+        self._manuals_stats_label.grid(
+            row=1,
+            column=1,
+            columnspan=2,
+            sticky="w",
+            padx=(0, 14),
+            pady=3,
+        )
+
+        for row, (title, value) in enumerate(
+            (
+                ("Папка мануалов (рядом с .exe):", str(MANUALS_DIR)),
+                ("Файл индекса (SQLite FTS5):", str(MANUALS_DB_PATH)),
+            ),
+            start=2,
+        ):
+            ctk.CTkLabel(
+                card,
+                text=title,
+                anchor="w",
+                width=_LABEL_WIDTH,
+                font=("Segoe UI", 11),
+                text_color=theme.TEXT_MUTED,
+            ).grid(row=row, column=0, sticky="w", padx=(14, 8), pady=3)
+            entry = ctk.CTkEntry(
+                card,
+                height=_ENTRY_HEIGHT,
+                fg_color=theme.BACKGROUND,
+                border_color=theme.BORDER,
+            )
+            entry.grid(
+                row=row,
+                column=1,
+                columnspan=2,
+                sticky="ew",
+                padx=(0, 14),
+                pady=3,
+            )
+            entry.insert(0, value)
+            entry.configure(state="readonly")
+
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.grid(
+            row=4,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=14,
+            pady=(8, 6),
+        )
+        self._index_button = ctk.CTkButton(
+            actions,
+            text=_INDEX_BUTTON_TEXT,
+            width=280,
+            height=_ENTRY_HEIGHT,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color=theme.ON_ACCENT,
+            command=self._start_indexing,
+        )
+        self._index_button.pack(side="left")
+        ctk.CTkButton(
+            actions,
+            text="Открыть папку manuals/",
+            width=230,
+            height=_ENTRY_HEIGHT,
+            fg_color=theme.SURFACE_ALT,
+            hover_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._open_manuals_dir,
+        ).pack(side="left", padx=(8, 0))
+
+        self._index_progress_bar = ctk.CTkProgressBar(
+            card,
+            height=8,
+            fg_color=theme.SURFACE_ALT,
+            progress_color=theme.ACCENT,
+        )
+        self._index_progress_bar.grid(
+            row=5,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            padx=14,
+            pady=(4, 4),
+        )
+        self._index_progress_bar.set(0)
+
+        self._manuals_status = ctk.CTkLabel(
+            card,
+            text="",
+            anchor="w",
+            justify="left",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+            wraplength=820,
+        )
+        self._manuals_status.grid(
+            row=6,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=14,
+            pady=(0, 12),
+        )
+
+        self._refresh_manuals_stats()
+
     def _build_probe_card(self) -> None:
         """Создать карточку параметров опроса: пауза и таймаут."""
-        card = self._card(2, "Параметры опроса")
+        card = self._card(3, "Параметры опроса")
         rows = (
             ("Пауза между офисами, минимум (сек.):", "gentle_delay_min"),
             ("Пауза между офисами, максимум (сек.):", "gentle_delay_max"),
@@ -270,8 +444,8 @@ class SettingsView(ctk.CTkFrame):
 
     def _build_footer(self) -> None:
         """Создать строку состояния, кнопку сохранения и подпись версии."""
-        footer = ctk.CTkFrame(self, fg_color="transparent")
-        footer.grid(row=3, column=0, sticky="ew")
+        footer = ctk.CTkFrame(self._scroll, fg_color="transparent")
+        footer.grid(row=4, column=0, sticky="ew")
         self._footer_status = ctk.CTkLabel(
             footer,
             text=f"Файл настроек: {USER_SETTINGS_PATH}",
@@ -292,12 +466,12 @@ class SettingsView(ctk.CTkFrame):
         ).pack(side="right")
 
         ctk.CTkLabel(
-            self,
+            self._scroll,
             text=_BRAND_LINE,
             anchor="w",
             font=("Segoe UI", 9),
             text_color=theme.TEXT_MUTED,
-        ).grid(row=4, column=0, sticky="w", pady=(6, 0))
+        ).grid(row=5, column=0, sticky="w", pady=(6, 0))
 
     def _fill(self, settings: UserSettings) -> None:
         """Заполнить поля страницы значениями настроек."""
@@ -313,6 +487,165 @@ class SettingsView(ctk.CTkFrame):
         """Перечитать настройки с диска и обновить поля страницы."""
         self._settings = load_user_settings()
         self._fill(self._settings)
+        self._refresh_manuals_stats()
+
+    def _refresh_manuals_stats(self) -> None:
+        """Обновить счётчики проиндексированных PDF, страниц и моделей."""
+        if not MANUALS_DB_PATH.exists():
+            self._manuals_stats_label.configure(
+                text="Индекс ещё не создан — запустите индексацию",
+                text_color=theme.TEXT_MUTED,
+            )
+            return
+        try:
+            stats = get_manuals_stats()
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            self._manuals_stats_label.configure(
+                text=f"Индекс недоступен: {exc}",
+                text_color=theme.status_colors("OFFLINE")["text"],
+            )
+            return
+
+        self._manuals_stats_label.configure(
+            text=(
+                f"{_format_count(stats.get('pdf_files', 0))} PDF · "
+                f"{_format_count(stats.get('pages', 0))} страниц · "
+                f"{_format_count(stats.get('models', 0))} моделей"
+            ),
+            text_color=theme.TEXT_PRIMARY,
+        )
+
+    def _start_indexing(self) -> None:
+        """Запустить индексацию папки `manuals/` в фоновом потоке.
+
+        Чтение PDF выполняется `storage.manuals_db.index_manuals_dir` в
+        потоке `asyncio.to_thread` через цикл событий приложения
+        (`run_coroutine`), поэтому главный поток Tk остаётся отзывчивым.
+        Прогресс файлов забирается опросом `_poll_index_progress`, а итог
+        (`_on_index_done`) обновляет счётчики индекса и журнал событий.
+        """
+        if self._indexing:
+            self._set_manuals_status("Индексация уже выполняется", error=True)
+            return
+        try:
+            MANUALS_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._set_manuals_status(
+                f"Не удалось создать папку {MANUALS_DIR}: {exc}", error=True
+            )
+            return
+
+        self._indexing = True
+        self._index_progress = None
+        self._index_button.configure(state="disabled", text="Индексация...")
+        self._index_progress_bar.set(0)
+        self._set_manuals_status(f"Индексация PDF из {MANUALS_DIR}...")
+        self.after(_INDEX_POLL_MS, self._poll_index_progress)
+        self._app.run_coroutine(self._index_task(), self._on_index_done)
+
+    async def _index_task(self) -> tuple[dict[str, int] | None, str | None]:
+        """Проиндексировать PDF в отдельном потоке и вернуть счётчики."""
+        try:
+            stats = await asyncio.to_thread(
+                index_manuals_dir,
+                MANUALS_DIR,
+                MANUALS_DB_PATH,
+                self._on_index_progress,
+            )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return None, f"{type(exc).__name__}: {exc}"
+        return stats, None
+
+    def _on_index_progress(
+        self, index: int, total: int, file_name: str
+    ) -> None:
+        """Запомнить прогресс индексации, пришедший из рабочего потока.
+
+        Колбэк `index_manuals_dir` вызывается в потоке `asyncio.to_thread`,
+        где нельзя трогать виджеты Tk: значение складывается в атрибут, а
+        главный поток читает его методом `_poll_index_progress`.
+        """
+        self._index_progress = (index, total, file_name)
+
+    def _poll_index_progress(self) -> None:
+        """Показать прогресс индексации в главном потоке Tk."""
+        if not self._indexing or not self.winfo_exists():
+            return
+        progress = self._index_progress
+        if progress is not None:
+            index, total, file_name = progress
+            share = index / total if total else 0.0
+            self._index_progress_bar.set(min(max(share, 0.0), 1.0))
+            self._set_manuals_status(
+                f"Индексация {index} из {total}: {file_name}"
+            )
+        self.after(_INDEX_POLL_MS, self._poll_index_progress)
+
+    def _on_index_done(
+        self, result: tuple[dict[str, int] | None, str | None]
+    ) -> None:
+        """Показать итог индексации и обновить счётчики индекса."""
+        if not self.winfo_exists():
+            return
+        self._indexing = False
+        self._index_button.configure(
+            state="normal", text=_INDEX_BUTTON_TEXT
+        )
+        stats, error = result
+        if error is not None or stats is None:
+            self._index_progress_bar.set(0)
+            self._set_manuals_status(
+                f"Индексация не выполнена: {error or 'нет данных'}",
+                error=True,
+            )
+            return
+
+        self._index_progress_bar.set(1)
+        self._refresh_manuals_stats()
+        summary = (
+            f"Готово: PDF {_format_count(stats.get('pdf_files', 0))}, "
+            f"проиндексировано {_format_count(stats.get('indexed', 0))}, "
+            f"пропущено {_format_count(stats.get('skipped', 0))}, "
+            f"ошибок {_format_count(stats.get('failed', 0))}, "
+            f"удалено {_format_count(stats.get('removed', 0))}, "
+            f"страниц {_format_count(stats.get('pages', 0))}"
+        )
+        self._set_manuals_status(summary)
+        self._app.log_line(f"Индексация мануалов: {summary}")
+
+    def _open_manuals_dir(self) -> None:
+        """Открыть папку `manuals/` рядом с `.exe` в проводнике Windows."""
+        try:
+            MANUALS_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._set_manuals_status(
+                f"Не удалось создать папку {MANUALS_DIR}: {exc}", error=True
+            )
+            return
+
+        opener = getattr(os, "startfile", None)
+        if opener is None:
+            self._set_manuals_status(
+                "Открытие папок доступно только в Windows", error=True
+            )
+            return
+        try:
+            opener(str(MANUALS_DIR))
+        except OSError as exc:
+            self._set_manuals_status(
+                f"Не удалось открыть папку: {exc}", error=True
+            )
+            return
+        self._set_manuals_status(f"Открыта папка: {MANUALS_DIR}")
+
+    def _set_manuals_status(self, text: str, error: bool = False) -> None:
+        """Показать состояние индексации мануалов под кнопками карточки."""
+        color = (
+            theme.status_colors("OFFLINE")["text"]
+            if error
+            else theme.TEXT_MUTED
+        )
+        self._manuals_status.configure(text=text, text_color=color)
 
     def _collect(self) -> UserSettings:
         """Прочитать поля страницы и вернуть проверенные настройки.

@@ -23,26 +23,41 @@ borderless-полями `CTkEntry` в режиме `readonly`: их можно �
 панели доступна красная кнопка «Удалить устройство»: она подтверждает
 удаление через `tkinter.messagebox.askyesno`, вызывает
 `storage.db.delete_device`, обновляет представления и закрывает карточку.
+
+Секция **«База знаний и диагностика»** связывает карточку с локальным
+индексом PDF-мануалов (`storage.manuals_db`): строка поиска предзаполняется
+кодом первой ошибки журнала, кнопка «Найти в мануалах» ищет совпадения
+(`search_manuals` с подсказкой модели аппарата) в фоновом потоке, а
+результаты показывают файл, номер страницы и сниппет с кнопкой «Открыть
+PDF» (SumatraPDF `-page N`, Adobe `/A "page=N"` либо ассоциация Windows).
+Кнопка **«Скопировать промпт для ИИ»** собирает инженерный промпт
+(`build_ai_diagnostic_prompt`) с паспортом, износом печки, кодом ошибки и
+найденными выдержками и кладёт его в буфер обмена. Кнопка **«Снять
+отпечаток (Debug)»** в нижней панели запускает `save_raw_fingerprint(ip)`
+в фоне, сохраняет `reports/fingerprint_<ip>.txt` и предлагает открыть файл.
 """
 
 from __future__ import annotations
 
+import asyncio
 import html
 import os
 import sqlite3
 import subprocess
 import webbrowser
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Iterable
 from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
-from tkinter import messagebox, ttk
+from tkinter import TclError, messagebox, ttk
 from typing import Any
 
 import customtkinter as ctk
 
 from config.error_codes import resolve_error_code
+from config.settings import APP_DIR, MANUALS_DIR
 from config.user_settings import load_user_settings
+from connectors.ews_hp import save_raw_fingerprint
 from connectors.raw_print import send_raw_print
 from connectors.registry import OfficeLocation, load_offices_table
 from gui import theme
@@ -56,16 +71,27 @@ from storage.db import (
     record_fuser_maintenance,
     update_device_notes,
 )
+from storage.manuals_db import build_ai_diagnostic_prompt, search_manuals
 
 # Прочерк для пустых значений карточки.
 NO_VALUE: str = "—"
 
 # Окно карточки и период аналитики износа (дней).
-# Ширина 1160 px нужна нижней панели: кнопки «Удалить устройство»,
-# «Сохранить паспорт (HTML)», «Печать сервисного листа» и «Открыть EWS»
-# вместе с подписью состояния помещаются в одну строку без обрезки.
-_WINDOW_SIZE: str = "1160x820"
+# Ширина 1340 px нужна нижней панели: кнопки «Удалить устройство»,
+# «Сохранить паспорт (HTML)», «Печать сервисного листа»,
+# «Снять отпечаток (Debug)» и «Открыть EWS» вместе с подписью состояния
+# помещаются в одну строку без обрезки.
+_WINDOW_SIZE: str = "1340x880"
 _ANALYTICS_DAYS: int = 30
+
+# Сколько совпадений по PDF-мануалам показывать в «Базе знаний».
+_KB_LIMIT: int = 8
+
+# Длина переноса строк сниппетов и подписей секции знаний, px.
+_KB_WRAP_LENGTH: int = 780
+
+# Имена исполняемых файлов Adobe Acrobat и Reader.
+_ADOBE_EXECUTABLES: tuple[str, ...] = ("Acrobat.exe", "AcroRd32.exe")
 
 # Период опроса готовности фоновой печати, мс.
 _POLL_DELAY_MS: int = 120
@@ -192,6 +218,58 @@ def _format_timestamp(value: Any) -> str:
     return text.replace("T", " ")[:16]
 
 
+def _viewer_roots() -> list[Path]:
+    """Вернуть каталоги поиска внешних просмотрщиков PDF.
+
+    Первым идёт каталог приложения: портативная сборка может лежать рядом
+    с `SumatraPDF.exe`. Далее стандартные каталоги Windows из переменных
+    окружения (пустые значения пропускаются).
+    """
+    roots: list[Path] = [APP_DIR]
+    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
+        value = os.environ.get(variable, "").strip()
+        if value:
+            roots.append(Path(value))
+    return roots
+
+
+def _first_existing(candidates: Iterable[Path]) -> Path | None:
+    """Вернуть первый существующий файл из перечня кандидатов."""
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def _pdf_viewer_command(pdf_path: Path, page_num: int) -> list[str] | None:
+    """Собрать команду внешнего просмотрщика PDF с переходом на страницу.
+
+    SumatraPDF открывается флагом `-page N`, Adobe Acrobat и Reader —
+    параметром `/A "page=N"`. Если ни один из них не найден, возвращается
+    `None`: файл открывается ассоциацией Windows (`os.startfile`) без
+    перехода на страницу.
+    """
+    page = max(int(page_num), 1)
+    roots = _viewer_roots()
+    sumatra = _first_existing(
+        [root / "SumatraPDF.exe" for root in roots]
+        + [root / "SumatraPDF" / "SumatraPDF.exe" for root in roots[1:]]
+    )
+    if sumatra is not None:
+        return [str(sumatra), "-page", str(page), str(pdf_path)]
+
+    adobe = _first_existing(
+        root / "Adobe" / product / app / exe
+        for root in roots[1:]
+        for product in ("Acrobat DC", "Acrobat Reader DC", "Acrobat")
+        for app in ("Acrobat", "Reader")
+        for exe in _ADOBE_EXECUTABLES
+    )
+    if adobe is not None:
+        return [str(adobe), "/A", f"page={page}", str(pdf_path)]
+    return None
+
+
 class PrinterCardDialog(ctk.CTkToplevel):
     """Карточка принтера: паспорт, расходники, износ, ошибки и заметки."""
 
@@ -208,6 +286,13 @@ class PrinterCardDialog(ctk.CTkToplevel):
             ]
             | None
         ) = None,
+        run_coroutine: (
+            Callable[
+                [Coroutine[Any, Any, Any], Callable[[Any], None]],
+                None,
+            ]
+            | None
+        ) = None,
         on_changed: Callable[[], None] | None = None,
     ) -> None:
         """Создать карточку устройства из базы либо по снимку стенда.
@@ -215,7 +300,9 @@ class PrinterCardDialog(ctk.CTkToplevel):
         `device_key` включает режим устройства из SQLite (заметки и ТО
         сохраняются), `snapshot`/`events` — режим эфемерного снимка со
         стенда. `submit_coroutine` передаёт корутину прямой печати в цикл
-        событий приложения, `on_changed` уведомляет представление об
+        событий приложения, `run_coroutine` — корутины базы знаний и
+        «сырого отпечатка» (поиск по мануалам, снятие отпечатка не
+        блокируют интерфейс), `on_changed` уведомляет представление об
         изменении базы (после сохранения заметки или отметки о ТО).
         """
         super().__init__(master)
@@ -223,17 +310,19 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._snapshot: dict[str, Any] = dict(snapshot or {})
         self._events: list[dict[str, Any]] = list(events or [])
         self._submit_coroutine = submit_coroutine
+        self._run_coroutine = run_coroutine
         self._on_changed = on_changed
         self._device: dict[str, Any] = {}
         self._office: OfficeLocation | None = None
         self._stats: dict[str, Any] = {}
         self._print_future: Future[tuple[bool, str]] | None = None
         self._export_banner: ctk.CTkFrame | None = None
+        self._kb_results: list[dict[str, Any]] = []
         self._ip: str = ""
 
         self.title("Карточка принтера")
         self.geometry(_WINDOW_SIZE)
-        self.minsize(820, 640)
+        self.minsize(900, 660)
         self.configure(fg_color=theme.BACKGROUND)
         self.transient(master)
 
@@ -356,6 +445,7 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._build_consumables()
         self._build_wear()
         self._build_errors()
+        self._build_knowledge()
         self._build_notes()
 
         footer = ctk.CTkFrame(self, fg_color="transparent")
@@ -576,6 +666,358 @@ class PrinterCardDialog(ctk.CTkToplevel):
         scrollbar.grid(row=1, column=1, sticky="ns", padx=(0, 14), pady=(0, 12))
         self._errors_tree.configure(yscrollcommand=scrollbar.set)
 
+    def _build_knowledge(self) -> None:
+        """Создать блок «База знаний и диагностика».
+
+        Секция объединяет локальный поиск по PDF-мануалам и подготовку
+        промпта для внешней LLM: строка запроса предзаполняется кодом
+        ошибки журнала, результаты поиска показывают файл, страницу и
+        сниппет с кнопкой «Открыть PDF», а кнопка «Скопировать промпт для
+        ИИ» кладёт структурированный текст в буфер обмена.
+        """
+        card = self._card("База знаний и диагностика")
+        ctk.CTkLabel(
+            card,
+            text="Запрос (код ошибки или узел):",
+            anchor="w",
+            width=180,
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+        ).grid(row=1, column=0, sticky="w", padx=(14, 6), pady=3)
+
+        self._kb_query = ctk.CTkEntry(
+            card,
+            height=28,
+            placeholder_text="13.05, fuser jam, tray 1",
+            fg_color=theme.BACKGROUND,
+            border_color=theme.BORDER,
+        )
+        self._kb_query.grid(row=1, column=1, sticky="ew", padx=(0, 6), pady=3)
+        self._kb_query.bind(
+            "<Return>", lambda _event: self._search_knowledge()
+        )
+
+        self._kb_search_button = ctk.CTkButton(
+            card,
+            text="Найти в мануалах",
+            width=170,
+            height=28,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._search_knowledge,
+        )
+        self._kb_search_button.grid(
+            row=1, column=2, sticky="e", padx=(0, 14), pady=3
+        )
+
+        self._kb_results_frame = ctk.CTkFrame(card, fg_color="transparent")
+        self._kb_results_frame.grid(
+            row=2,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            padx=14,
+            pady=(4, 0),
+        )
+        self._kb_results_frame.grid_columnconfigure(0, weight=1)
+
+        actions = ctk.CTkFrame(card, fg_color="transparent")
+        actions.grid(
+            row=3,
+            column=0,
+            columnspan=3,
+            sticky="ew",
+            padx=14,
+            pady=(8, 4),
+        )
+        ctk.CTkButton(
+            actions,
+            text="Скопировать промпт для ИИ",
+            width=290,
+            height=34,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            text_color=theme.ON_ACCENT,
+            font=("Segoe UI", 12, "bold"),
+            command=self._copy_ai_prompt,
+        ).pack(side="left")
+
+        self._kb_status = ctk.CTkLabel(
+            card,
+            text="",
+            anchor="w",
+            justify="left",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+            wraplength=_KB_WRAP_LENGTH,
+        )
+        self._kb_status.grid(
+            row=4,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=14,
+            pady=(0, 12),
+        )
+
+        if self._run_coroutine is None:
+            self._kb_search_button.configure(state="disabled")
+            self._set_kb_status(
+                "Поиск по мануалам недоступен без цикла событий"
+            )
+
+    def _render_kb_results(self, results: list[dict[str, Any]]) -> None:
+        """Показать найденные страницы мануалов с кнопкой «Открыть PDF»."""
+        for child in self._kb_results_frame.winfo_children():
+            child.destroy()
+        self._kb_results = list(results)
+        if not results:
+            ctk.CTkLabel(
+                self._kb_results_frame,
+                text=(
+                    "Совпадений в индексе нет. Проверьте запрос или "
+                    "проиндексируйте папку manuals/ в «Настройках»."
+                ),
+                anchor="w",
+                justify="left",
+                wraplength=_KB_WRAP_LENGTH,
+                font=("Segoe UI", 10),
+                text_color=theme.TEXT_MUTED,
+            ).grid(row=0, column=0, sticky="w", pady=(0, 6))
+            return
+
+        for index, match in enumerate(results):
+            name = str(match.get("file_name") or "мануал")
+            raw_page = match.get("page_num")
+            page_num = (
+                raw_page
+                if isinstance(raw_page, int) and not isinstance(raw_page, bool)
+                else 0
+            )
+            header = f"{name} · стр. {page_num}" if page_num else name
+            if match.get("is_model_match"):
+                header += " · мануал этой модели"
+
+            row = ctk.CTkFrame(
+                self._kb_results_frame,
+                fg_color=theme.BACKGROUND,
+                corner_radius=8,
+            )
+            row.grid(row=index, column=0, sticky="ew", pady=3)
+            row.grid_columnconfigure(0, weight=1)
+            ctk.CTkLabel(
+                row,
+                text=header,
+                anchor="w",
+                font=("Segoe UI", 11, "bold"),
+                text_color=theme.TEXT_PRIMARY,
+            ).grid(row=0, column=0, sticky="w", padx=10, pady=(6, 0))
+            ctk.CTkLabel(
+                row,
+                text=str(match.get("snippet") or NO_VALUE),
+                anchor="w",
+                justify="left",
+                wraplength=_KB_WRAP_LENGTH,
+                font=("Segoe UI", 10),
+                text_color=theme.TEXT_MUTED,
+            ).grid(row=1, column=0, sticky="w", padx=10, pady=(0, 6))
+            ctk.CTkButton(
+                row,
+                text="Открыть PDF",
+                width=130,
+                height=26,
+                fg_color=theme.SURFACE,
+                hover_color=theme.BORDER,
+                border_width=1,
+                border_color=theme.BORDER,
+                text_color=theme.TEXT_PRIMARY,
+                command=(
+                    lambda file_name=name, page=page_num: self._open_pdf(
+                        file_name, page
+                    )
+                ),
+            ).grid(row=0, column=1, rowspan=2, sticky="e", padx=10, pady=6)
+
+    def _search_knowledge(self) -> None:
+        """Найти совпадения по коду ошибки или запросу в индексе FTS5."""
+        query = self._kb_query.get().strip()
+        model_hint = self._model_text()
+        if not query and model_hint == NO_VALUE:
+            self._set_kb_status(
+                "Введите код ошибки или запрос для поиска", error=True
+            )
+            return
+
+        self._kb_search_button.configure(state="disabled")
+        self._set_kb_status("Поиск по базе сервис-мануалов...")
+        if self._run_coroutine is None:
+            try:
+                results = search_manuals(query, model_hint, _KB_LIMIT)
+            except (OSError, sqlite3.Error, ValueError) as exc:
+                self._kb_search_button.configure(state="normal")
+                self._set_kb_status(f"Поиск: {exc}", error=True)
+                return
+            self._on_search_done((results, None))
+            return
+        self._run_coroutine(
+            self._search_task(query, model_hint), self._on_search_done
+        )
+
+    async def _search_task(
+        self, query: str, model_hint: str
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Выполнить поиск по индексу мануалов в отдельном потоке."""
+        try:
+            results = await asyncio.to_thread(
+                search_manuals, query, model_hint, _KB_LIMIT
+            )
+        except (OSError, sqlite3.Error, ValueError) as exc:
+            return [], f"{type(exc).__name__}: {exc}"
+        return results, None
+
+    def _on_search_done(
+        self, result: tuple[list[dict[str, Any]], str | None]
+    ) -> None:
+        """Показать результаты поиска по мануалам в секции знаний."""
+        if not self.winfo_exists():
+            return
+        self._kb_search_button.configure(state="normal")
+        results, error = result
+        if error is not None:
+            self._set_kb_status(f"Поиск не выполнен: {error}", error=True)
+            return
+        self._render_kb_results(results)
+        if results:
+            self._set_kb_status(
+                f"Найдено страниц мануалов: {len(results)}"
+            )
+        else:
+            self._set_kb_status(
+                "Совпадений нет: измените запрос или проиндексируйте manuals/"
+            )
+
+    def _open_pdf(self, file_name: str, page_num: int) -> None:
+        """Открыть PDF-мануал на найденной странице.
+
+        SumatraPDF запускается с флагом `-page N`, Adobe Acrobat/Reader —
+        с параметром `/A "page=N"`. Если поддерживающий страницы
+        просмотрщик не установлен, файл открывается ассоциацией Windows
+        (`os.startfile`) без перехода на страницу.
+        """
+        path = MANUALS_DIR / str(file_name)
+        if not path.is_file():
+            self._set_kb_status(
+                f"Файл мануала не найден: {path}", error=True
+            )
+            return
+
+        command = _pdf_viewer_command(path, page_num)
+        if command is None:
+            self._open_file(path)
+            self._set_kb_status(f"Открыт мануал: {path.name}")
+            return
+        try:
+            subprocess.Popen(command)
+        except OSError:
+            self._open_file(path)
+            return
+        self._set_kb_status(
+            f"Открыт мануал: {path.name}, стр. {max(int(page_num), 1)}"
+        )
+
+    def _copy_ai_prompt(self) -> None:
+        """Собрать промпт для внешней LLM и скопировать его в буфер.
+
+        Промпт включает паспорт и износ аппарата, код и расшифровку
+        ошибки, частоту её повторения и найденные выдержки из локального
+        индекса мануалов: текст готов к вставке в ChatGPT, DeepSeek,
+        Gemini или Алису без доработки.
+        """
+        code, description = self._primary_error()
+        prompt = build_ai_diagnostic_prompt(
+            self._prompt_device_info(), code, description, self._kb_results
+        )
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(prompt)
+            self.update_idletasks()
+        except TclError as exc:
+            self._set_kb_status(
+                f"Буфер обмена недоступен: {exc}", error=True
+            )
+            return
+        self._set_kb_status(
+            f"Промпт скопирован ({len(prompt)} символов). Вставьте его в "
+            "ChatGPT, DeepSeek или Gemini."
+        )
+
+    def _primary_error(self) -> tuple[str | None, str | None]:
+        """Вернуть код и расшифровку первой аппаратной ошибки журнала."""
+        for event in self._events:
+            if not isinstance(event, dict):
+                continue
+            code = str(event.get("code") or "").strip()
+            if code:
+                return code, resolve_error_code(code)
+        query = self._kb_query.get().strip()
+        if query:
+            return query, resolve_error_code(query)
+        return None, None
+
+    def _prompt_device_info(self) -> dict[str, Any]:
+        """Собрать паспорт и износ аппарата для промпта внешней LLM."""
+        info: dict[str, Any] = dict(self._device)
+        model = self._model_text()
+        if model != NO_VALUE:
+            info["model"] = model
+
+        pages = info.get("last_page_count")
+        if isinstance(pages, bool) or not isinstance(pages, (int, float)):
+            snapshot_pages = _snapshot_pages(self._snapshot)
+            if snapshot_pages is not None:
+                info["last_page_count"] = snapshot_pages
+        if not str(info.get("last_ip") or "").strip():
+            info["last_ip"] = self._ip
+
+        serial = self._serial()
+        if serial != NO_VALUE and not str(
+            info.get("serial_number") or ""
+        ).strip():
+            info["serial_number"] = serial
+        if not str(info.get("last_status") or "").strip():
+            info["last_status"] = "ONLINE" if self._snapshot else NO_VALUE
+
+        hardware_errors = self._stats.get("hardware_errors_count")
+        if isinstance(hardware_errors, int) and not isinstance(
+            hardware_errors, bool
+        ):
+            info.setdefault("error_count", hardware_errors)
+        period_days = self._stats.get("period_days")
+        if isinstance(period_days, int) and not isinstance(period_days, bool):
+            info.setdefault("period_days", period_days)
+        return info
+
+    def _initial_query(self) -> str:
+        """Вернуть код первой ошибки журнала для предзаполнения поиска."""
+        for event in self._events:
+            if isinstance(event, dict):
+                code = str(event.get("code") or "").strip()
+                if code:
+                    return code
+        return ""
+
+    def _set_kb_status(self, text: str, error: bool = False) -> None:
+        """Показать состояние поиска по мануалам и копирования промпта."""
+        color = (
+            theme.status_colors("OFFLINE")["text"]
+            if error
+            else theme.TEXT_MUTED
+        )
+        self._kb_status.configure(text=text, text_color=color)
+
     def _build_notes(self) -> None:
         """Создать блок заметки инженера и кнопки обслуживания."""
         card = self._card("Заметка инженера")
@@ -681,6 +1123,20 @@ class PrinterCardDialog(ctk.CTkToplevel):
             text_color=theme.TEXT_PRIMARY,
             command=self._open_ews,
         ).pack(side="right", padx=(0, 8))
+        self._fingerprint_button = ctk.CTkButton(
+            footer,
+            text="Снять отпечаток (Debug)",
+            width=210,
+            fg_color=theme.SURFACE,
+            hover_color=theme.BORDER,
+            border_width=1,
+            border_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._collect_fingerprint,
+        )
+        self._fingerprint_button.pack(side="right", padx=(0, 8))
+        if self._run_coroutine is None:
+            self._fingerprint_button.configure(state="disabled")
 
     def _fill(self) -> None:
         """Заполнить все секции карточки текущими данными устройства."""
@@ -691,6 +1147,10 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._fill_errors()
         self._notes_box.delete("1.0", "end")
         self._notes_box.insert("1.0", str(self._device.get("notes") or ""))
+        self._kb_query.delete(0, "end")
+        self._kb_query.insert(0, self._initial_query())
+        if self._run_coroutine is not None and self._kb_query.get().strip():
+            self._search_knowledge()
 
     def _model_text(self) -> str:
         """Вернуть модель аппарата из снимка либо из строки базы."""
@@ -1093,6 +1553,52 @@ class PrinterCardDialog(ctk.CTkToplevel):
         ok, message = future.result()
         self._print_button.configure(state="normal")
         self._set_status(message, error=not ok)
+
+    def _collect_fingerprint(self) -> None:
+        """Снять «сырой отпечаток» устройства в фоне (режим Debug).
+
+        Функция `connectors.ews_hp.save_raw_fingerprint` собирает статусы
+        и заголовки HTTP/HTTPS по путям EWS/LEDM/SWS, фрагменты HTML/JSON,
+        состояние портов 80/443/9100 и ответы базовых SNMP OID, а затем
+        пишет `reports/fingerprint_<ip>.txt`. Запросы идут в цикле событий
+        приложения, поэтому интерфейс карточки не замирает; по готовности
+        показывается баннер «Открыть файл» / «Открыть папку».
+        """
+        if self._run_coroutine is None or not self._ip:
+            self._set_status(
+                "Отпечаток недоступен: нет адреса или цикла событий", True
+            )
+            return
+
+        self._fingerprint_button.configure(state="disabled")
+        self._set_status(f"Снятие отпечатка с {self._ip}...")
+        self._run_coroutine(
+            self._fingerprint_task(), self._on_fingerprint_done
+        )
+
+    async def _fingerprint_task(self) -> tuple[Path | None, str | None]:
+        """Снять отпечаток устройства и вернуть путь к файлу либо ошибку."""
+        try:
+            path = await save_raw_fingerprint(self._ip)
+        except OSError as exc:
+            return None, f"Не удалось сохранить отпечаток: {exc}"
+        return path, None
+
+    def _on_fingerprint_done(
+        self, result: tuple[Path | None, str | None]
+    ) -> None:
+        """Показать сохранённый отпечаток и предложить открыть файл."""
+        if not self.winfo_exists():
+            return
+        self._fingerprint_button.configure(state="normal")
+        path, error = result
+        if error is not None or path is None:
+            self._set_status(error or "Отпечаток не сохранён", error=True)
+            return
+
+        self._set_status(f"Отпечаток сохранён: {path}")
+        self._log_action(f"Сырой отпечаток {self._ip}: {path}")
+        self._show_export_banner(path)
 
     def _save_passport(self) -> None:
         """Сохранить автономный HTML-паспорт аппарата и показать баннер."""
