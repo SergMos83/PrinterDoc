@@ -12,7 +12,10 @@
   полосой «Топ-5 офисов / Остальные» и «Всего критических ошибок за
   период» с полосой категорий «Замятия / Печка / Сканер-Лазер»;
 * «Светофор здоровья филиалов» — сводная полоса и переключаемая таблица
-  филиалов (`Красный` / `Жёлтый` / `Зелёный`);
+  филиалов (`Красный` / `Жёлтый` / `Зелёный`) высотой 10 строк с полосой
+  прокрутки и колонкой «Город / Телефон» из реестра офисов; двойной
+  щелчок по строке открывает «Реестр принтеров» с поиском по коду
+  филиала (`office_code`) и фильтром «Все»;
 * два блока горизонтальных полос — «Лидеры печати» и «Лидеры по
   ошибкам» (Топ-5 и строка «Остальные»); аппараты без распознанной
   модели в расчёт «Топ-5» не попадают.
@@ -36,6 +39,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
 from config.user_settings import load_user_settings
+from connectors.registry import load_offices_table
 from gui import theme
 from gui.views.export_dialog import ExportSuccessDialog
 from storage.db import get_branch_traffic_light, get_period_analytics
@@ -76,10 +80,11 @@ _TIER2_COLUMNS: tuple[tuple[str, str, int], ...] = (
 # Колонки таблицы светофора филиалов.
 _BRANCH_COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("office", "Филиал", 140),
-    ("devices", "Аппаратов", 110),
-    ("offline", "Оффлайн", 100),
-    ("pages", "Печать за 30 дней", 170),
-    ("issues", "Проблемы", 640),
+    ("place", "Город / Телефон", 220),
+    ("devices", "Аппаратов", 100),
+    ("offline", "Оффлайн", 90),
+    ("pages", "Печать за 30 дней", 160),
+    ("issues", "Проблемы", 420),
 )
 
 # Фильтры таблицы светофора: подпись → ключ цвета филиала.
@@ -214,6 +219,7 @@ class AnalyticsView(ctk.CTkFrame):
         self._custom_range: tuple[str, str] | None = None
         self._data: dict[str, Any] = {}
         self._branches: list[dict[str, Any]] = []
+        self._branch_meta: dict[str, str] = {}
         self._branch_filter: str = "RED"
         self._sort_column: str | None = None
         self._sort_ascending: bool = True
@@ -450,7 +456,7 @@ class AnalyticsView(ctk.CTkFrame):
             card,
             columns=tuple(key for key, _title, _width in _BRANCH_COLUMNS),
             show="headings",
-            height=4,
+            height=10,
             selectmode="browse",
         )
         for key, heading, width in _BRANCH_COLUMNS:
@@ -463,7 +469,13 @@ class AnalyticsView(ctk.CTkFrame):
                 stretch=key == "issues",
             )
         self.apply_theme()
-        self._branch_tree.grid(row=2, column=0, sticky="ew", padx=14, pady=(0, 12))
+        self._branch_tree.grid(
+            row=2, column=0, sticky="ew", padx=(14, 0), pady=(0, 12)
+        )
+        scrollbar = ctk.CTkScrollbar(card, command=self._branch_tree.yview)
+        scrollbar.grid(row=2, column=1, sticky="ns", padx=(0, 14), pady=(0, 12))
+        self._branch_tree.configure(yscrollcommand=scrollbar.set)
+        self._branch_tree.bind("<Double-1>", self._on_branch_double_click)
 
     def _build_leaders(self) -> None:
         """Создать два блока горизонтальных полос «Топ-5 + Остальные»."""
@@ -603,6 +615,7 @@ class AnalyticsView(ctk.CTkFrame):
 
         self._data = data
         self._branches = branches
+        self._branch_meta = self._load_branch_meta()
         self._fill_summary()
         self._fill_traffic_light()
         self._fill_leaders()
@@ -754,6 +767,28 @@ class AnalyticsView(ctk.CTkFrame):
         )
         self._fill_branch_table()
 
+    @staticmethod
+    def _load_branch_meta() -> dict[str, str]:
+        """Собрать карту «код офиса → город и телефон» из реестра офисов.
+
+        Метаданные берутся из `offices.csv` (`load_offices_table`), который
+        указан в пользовательских настройках; отсутствие или ошибка чтения
+        файла не ломают светофор — колонка «Город / Телефон» покажет
+        прочерк.
+        """
+        settings = load_user_settings()
+        try:
+            offices = load_offices_table(Path(settings.offices_file))
+        except (OSError, ValueError):
+            return {}
+
+        meta: dict[str, str] = {}
+        for office in offices:
+            parts = [part for part in (office.city, office.phone) if part]
+            if parts:
+                meta[office.code] = " · ".join(parts)
+        return meta
+
     def _on_branch_filter_change(self, selected: str) -> None:
         """Переключить цветовую выборку таблицы светофора."""
         self._branch_filter = _BRANCH_FILTERS.get(selected, "RED")
@@ -774,11 +809,13 @@ class AnalyticsView(ctk.CTkFrame):
             tags = [str(branch.get("status_color") or "GREEN").lower()]
             if index % 2 == 1:
                 tags.append("even")
+            code = str(branch.get("office_code") or "").strip()
             self._branch_tree.insert(
                 "",
                 "end",
                 values=(
-                    _text(branch.get("office_code")),
+                    _text(code),
+                    _text(self._branch_meta.get(code.upper())),
                     _format_count(branch.get("device_count")),
                     _format_count(branch.get("offline_count")),
                     _format_count(branch.get("total_pages_30d")),
@@ -786,6 +823,25 @@ class AnalyticsView(ctk.CTkFrame):
                 ),
                 tags=tuple(tags),
             )
+
+    def _on_branch_double_click(self, event: Any) -> None:
+        """Открыть реестр с фильтром по филиалу двойного щелчка.
+
+        Двойной щелчок по строке светофора переключает приложение на
+        вкладку «Реестр принтеров» и подставляет код офиса (`office_code`)
+        в строку живого поиска с фильтром «Все» —
+        `PrintDoctorApp.open_registry_branch` → `RegistryView.focus_branch`.
+        """
+        row = self._branch_tree.identify_row(event.y)
+        if not row:
+            return
+        self._branch_tree.selection_set(row)
+        values = self._branch_tree.item(row, "values")
+        code = str(values[0]).strip() if values else ""
+        if not code or code == NO_VALUE:
+            self._set_status("У филиала нет кода офиса", error=True)
+            return
+        self._app.open_registry_branch(code)
 
     def _fill_leaders(self) -> None:
         """Заполнить блоки «Лидеры печати» и «Лидеры по ошибкам»."""

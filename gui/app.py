@@ -16,8 +16,8 @@
 подпись `Готово` / `Опрос: X / Y` в «Корпоративном поиске» (`ScannerView`)
 и рядом с кнопкой «Обновить базу» (`RegistryView`). Щелчок левой кнопкой
 мыши по любому из этих индикаторов открывает лёгкий диалог
-`ScanLogDialog` с сырым журналом последнего сканирования (он же доступен
-кнопкой «Журнал сканирования» в боковой панели).
+`ScanLogDialog` с журналом событий (он же доступен кнопкой
+«Журнал событий» в боковой панели).
 
 Все сетевые операции выполняются в отдельном потоке с циклом `asyncio`.
 Отмена глобальная: `threading.Event` общий для всех режимов, поэтому любая
@@ -99,7 +99,7 @@ _CTRL_LATIN_KEYSYMS: frozenset[str] = frozenset(
 
 
 class ScanLogDialog(ctk.CTkToplevel):
-    """Лёгкий просмотр сырого журнала последнего сканирования."""
+    """Лёгкий просмотр «Журнала событий» приложения."""
 
     def __init__(
         self,
@@ -109,7 +109,7 @@ class ScanLogDialog(ctk.CTkToplevel):
         """Создать окно журнала и показать накопленные строки сканирования."""
         super().__init__(master)
         self._lines_provider = lines_provider
-        self.title("Журнал сканирования")
+        self.title("Журнал событий")
         self.geometry("820x560")
         self.minsize(640, 420)
         self.configure(fg_color=theme.BACKGROUND)
@@ -119,7 +119,7 @@ class ScanLogDialog(ctk.CTkToplevel):
         header.pack(fill="x", padx=16, pady=(12, 6))
         ctk.CTkLabel(
             header,
-            text="Сырой журнал последнего сканирования",
+            text="Журнал событий",
             anchor="w",
             font=("Segoe UI", 15, "bold"),
             text_color=theme.TEXT_PRIMARY,
@@ -284,7 +284,7 @@ class PrintDoctorApp(ctk.CTk):
 
         ctk.CTkButton(
             sidebar,
-            text="  Журнал сканирования",
+            text="  Журнал событий",
             image=theme.load_icon("folder"),
             compound="left",
             anchor="w",
@@ -368,6 +368,17 @@ class PrintDoctorApp(ctk.CTk):
         if callable(refresh):
             refresh()
 
+    def open_registry_branch(self, office_code: str) -> None:
+        """Открыть «Реестр принтеров» с фильтром по коду филиала.
+
+        Используется двойным щелчком по строке «Светофора здоровья
+        филиалов» в аналитике: реестр показывается и перечитывает базу,
+        после чего `RegistryView.focus_branch` переключает фильтр на
+        «Все» и подставляет `office_code` в строку живого поиска.
+        """
+        self.show_view(_VIEW_REGISTRY)
+        self._registry.focus_branch(office_code)
+
     def set_status(self, text: str, error: bool = False) -> None:
         """Обновить состояние задачи в заголовках карточек представлений."""
         self._status_text = text
@@ -403,7 +414,7 @@ class PrintDoctorApp(ctk.CTk):
                 update(normalized)
 
     def log_line(self, text: str) -> None:
-        """Добавить строку в сырой журнал последнего сканирования."""
+        """Добавить строку в «Журнал событий»."""
         stamp = datetime.now().strftime("%H:%M:%S")
         line = f"[{stamp}] {text}"
         self._log_lines.append(line)
@@ -414,7 +425,7 @@ class PrintDoctorApp(ctk.CTk):
             dialog.append_line(line)
 
     def open_log_dialog(self) -> None:
-        """Открыть лёгкий диалог с сырым журналом сканирования."""
+        """Открыть лёгкий диалог «Журнал событий»."""
         dialog = self._log_dialog
         if dialog is not None and dialog.winfo_exists():
             dialog.reload()

@@ -2037,7 +2037,9 @@ def record_fuser_maintenance(
     `devices.fuser_reset_pages` приравнивается к последнему известному
     пробегу аппарата (`devices.last_page_count`, резерв — последний снимок
     в `snapshots`), поэтому `compute_device_health_metrics` снова считает
-    ресурс печки с нуля. В комментарий `devices.notes` добавляется строка
+    ресурс печки с нуля. Общий пробег аппарата (`devices.last_page_count`,
+    «Общий пробег (с завода)») при этом не изменяется. В комментарий
+    `devices.notes` добавляется строка
     `[ДД.ММ.ГГГГ] Выполнено ТО / замена печки`.
 
     Возвращает `True`, если запись обновлена, и `False` для неизвестного
@@ -2071,6 +2073,9 @@ def record_fuser_maintenance(
 
         notes = str(device["notes"] or "").strip()
         updated_notes = f"{notes}\n{note_line}" if notes else note_line
+        # `last_page_count` (общий пробег с завода) сознательно не
+        # обновляется: отметка ТО обнуляет только виртуальный счётчик
+        # печки `fuser_reset_pages`, поэтому общий пробег сохраняется.
         connection.execute(
             "UPDATE devices SET fuser_reset_pages = ?, notes = ? "
             "WHERE device_key = ?",

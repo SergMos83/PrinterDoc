@@ -11,9 +11,10 @@
    данные прямого подключения, ничего не записывая в общую базу.
 
 Окно выводит паспорт (`Модель`, `S/N`, `MAC`, `IP`, `Филиал`, `Адрес`,
-`Телефон`), уровни расходных материалов, аналитику износа (дневной пробег,
-коэффициент нагрузки, остаток ресурса печки и прогноз дней до ТО) и
-расшифрованный журнал аппаратных ошибок. Значения паспорта показаны
+`Телефон`), уровни расходных материалов, аналитику износа (первой строкой
+блока — `Общий пробег (с завода)` из `last_page_count`, далее дневной
+пробег, коэффициент нагрузки, остаток ресурса печки и прогноз дней до ТО)
+и расшифрованный журнал аппаратных ошибок. Значения паспорта показаны
 borderless-полями `CTkEntry` в режиме `readonly`: их можно выделить мышью и
 скопировать через `Ctrl+C`, не опасаясь случайной правки. Действия:
 «Открыть EWS в браузере», «Печать сервисного листа (RAW 9100)»,
@@ -87,6 +88,7 @@ _PASSPORT_HTML_FIELDS: tuple[tuple[str, str], ...] = (
     ("firmware", "Прошивка"),
 )
 _WEAR_HTML_FIELDS: tuple[tuple[str, str], ...] = (
+    ("total", "Общий пробег (с завода)"),
     ("daily", "Средний пробег в день"),
     ("monthly", "Прогноз в месяц"),
     ("load", "Нагрузка к нормативу"),
@@ -451,6 +453,7 @@ class PrinterCardDialog(ctk.CTkToplevel):
         card = self._card("Износ и нагрузка")
         self._wear_labels: dict[str, ctk.CTkLabel] = {}
         fields = (
+            ("total", "Общий пробег (с завода)"),
             ("daily", "Средний пробег в день"),
             ("monthly", "Прогноз в месяц"),
             ("load", "Нагрузка к нормативу"),
@@ -488,9 +491,12 @@ class PrinterCardDialog(ctk.CTkToplevel):
             )
             self._wear_labels[key] = label
 
+        # Полосы ресурса печки и нагрузки идут сразу под последней парой
+        # строк: номер строки считается от числа полей блока износа.
+        bars_row = 1 + (len(fields) + 1) // 2
         bars = ctk.CTkFrame(card, fg_color="transparent")
         bars.grid(
-            row=6,
+            row=bars_row,
             column=0,
             columnspan=2,
             sticky="ew",
@@ -858,7 +864,18 @@ class PrinterCardDialog(ctk.CTkToplevel):
             "mid": "Средний",
             "enterprise": "Высокий",
         }
+        # Общий пробег с завода берётся из `last_page_count` строки базы
+        # (для снимка стенда — из счётчика страниц снимка) и не зависит
+        # от счётчика ТО `fuser_reset_pages`.
+        total_pages = device_row.get("last_page_count")
+        total_text = (
+            f"{_format_count(total_pages)} стр."
+            if isinstance(total_pages, (int, float))
+            and not isinstance(total_pages, bool)
+            else NO_VALUE
+        )
         values = {
+            "total": total_text,
             "daily": f"{_format_decimal(metrics.get('daily_pages'))} стр.",
             "monthly": f"{_format_count(metrics.get('monthly_est'))} стр.",
             "load": f"×{_format_decimal(metrics.get('load_ratio'), 2)}",
@@ -956,7 +973,14 @@ class PrinterCardDialog(ctk.CTkToplevel):
             self._device = stored
 
     def _record_maintenance(self) -> None:
-        """Отметить выполненное ТО печки и обновить износ и заметку."""
+        """Отметить выполненное ТО печки и обновить износ и заметку.
+
+        `storage.db.record_fuser_maintenance` меняет только виртуальный
+        счётчик печки `fuser_reset_pages` (пробег на момент ТО) и
+        комментарий: общий пробег аппарата `last_page_count` («Общий
+        пробег (с завода)») не сбрасывается, поэтому после отметки ТО
+        обнуляется лишь «Пробег с последнего ТО».
+        """
         if self._device_key is None:
             self._set_status("Отметка ТО доступна только для устройств из базы", True)
             return

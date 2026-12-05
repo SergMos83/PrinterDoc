@@ -17,7 +17,7 @@ KPI-карточки кликабельны: щелчок левой кнопк�
 
 Рядом с кнопкой «Обновить базу» находится компактный индикатор состояния
 задачи (полоса прогресса и подпись `Готово` / `Опрос: X / Y`): щелчок по
-нему открывает журнал сканирования, а прогресс обновляется из
+нему открывает «Журнал событий», а прогресс обновляется из
 `gui.app.PrintDoctorApp`. Кнопка «Удалить» удаляет выбранный аппарат из
 SQLite (`devices`, `snapshots`, `device_events`) после подтверждения
 `tkinter.messagebox.askyesno` и перечитывает таблицу с KPI-счётчиками.
@@ -28,6 +28,11 @@ SQLite (`devices`, `snapshots`, `device_events`) после подтвержде
 во время работы кнопка превращается в «Остановить» (общий
 `threading.Event` приложения). Двойной щелчок по строке открывает
 `PrinterCardDialog` выбранного устройства.
+
+Реестр принимает переход из «Светофора здоровья филиалов» аналитики:
+метод `RegistryView.focus_branch(office_code)` переключает фильтр на
+«Все», подставляет код филиала в строку живого поиска и выделяет первую
+найденную строку таблицы.
 """
 
 from __future__ import annotations
@@ -73,7 +78,7 @@ _COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("office", "Филиал / Город", 180),
     ("model", "Модель", 220),
     ("identity", "IP / S/N", 200),
-    ("pages", "Пробег (+дельта)", 160),
+    ("pages", "Общий пробег (+Δ)", 160),
     ("density", "Ошибки / 1000 стр.", 150),
     ("fuser", "Ресурс печки", 180),
     ("notes", "Заметка", 260),
@@ -365,7 +370,7 @@ class RegistryView(ctk.CTkFrame):
         self._update_button.grid(row=0, column=0, padx=(12, 8), pady=10)
 
         # Компактный индикатор состояния задачи в заголовке панели действий:
-        # щелчок по полосе или подписи открывает журнал сканирования.
+        # щелчок по полосе или подписи открывает «Журнал событий».
         indicator = ctk.CTkFrame(bar, fg_color="transparent")
         indicator.grid(row=0, column=1, padx=(0, 10), pady=10)
         self._task_progress = ctk.CTkProgressBar(
@@ -471,7 +476,7 @@ class RegistryView(ctk.CTkFrame):
         self._task_progress.set(min(max(float(value), 0.0), 1.0))
 
     def _open_log(self) -> None:
-        """Открыть журнал сканирования щелчком по индикатору состояния."""
+        """Открыть «Журнал событий» щелчком по индикатору состояния."""
         self._app.open_log_dialog()
 
     def _build_table(self) -> None:
@@ -745,6 +750,36 @@ class RegistryView(ctk.CTkFrame):
         self._filter = selected if selected in _FILTERS else _FILTER_ALL
         self._refresh_kpi_selection()
         self._render_table()
+
+    def focus_branch(self, office_code: str) -> None:
+        """Отфильтровать реестр по коду филиала (переход из светофора).
+
+        Вызывается при двойном щелчке по строке «Светофора здоровья
+        филиалов» в аналитике: фильтр-пилюля переключается на «Все»,
+        строка живого поиска заполняется кодом офиса (`office_code`),
+        таблица перерисовывается, а первая найденная строка выделяется —
+        карточку аппарата можно открыть двойным щелчком или клавишей
+        `Enter`.
+        """
+        code = str(office_code or "").strip()
+        if not code or code == NO_VALUE:
+            self._app.set_status("У филиала нет кода офиса")
+            return
+
+        self._filter = _FILTER_ALL
+        self._filter_switch.set(_FILTER_ALL)
+        self._refresh_kpi_selection()
+        self._search_var.set(code)
+
+        children = self._tree.get_children()
+        if not children:
+            self._app.set_status(
+                f"Реестр: по филиалу {code} аппараты не найдены"
+            )
+            return
+        self._tree.selection_set(children[0])
+        self._tree.see(children[0])
+        self._app.set_status(f"Реестр: филиал {code}")
 
     def _display_status(self, device: dict[str, Any]) -> str:
         """Вернуть ключ статуса строки для цвета текста таблицы."""
