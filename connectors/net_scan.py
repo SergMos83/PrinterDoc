@@ -116,7 +116,7 @@ async def tcp_probe(ip: str, port: int, timeout: float = 1.0) -> bool:
             timeout=timeout,
         )
         return True
-    except (asyncio.TimeoutError, OSError):
+    except (TimeoutError, OSError):
         return False
     finally:
         if writer is not None:
@@ -199,7 +199,7 @@ async def _query_snmp_sysdescr(
             return None
 
         return str(var_binds[0][1]).strip()
-    except (asyncio.TimeoutError, OSError):
+    except (TimeoutError, OSError):
         return None
     finally:
         # Закрываем диспетчер только собственного движка:
@@ -238,7 +238,7 @@ async def _query_hp_ews_model(
                     if response.status != 200:
                         continue
                     xml_bytes = await response.read()
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except (TimeoutError, aiohttp.ClientError):
                 continue
 
             try:
@@ -788,7 +788,7 @@ async def _wake_apipa_neighbors(
         transport.sendto(SNMP_PROBE_PAYLOAD, (APIPA_BROADCAST_IP, 161))
         transport.sendto(SLP_PROBE_PAYLOAD, (APIPA_BROADCAST_IP, 427))
         await asyncio.sleep(wait_seconds)
-    except (OSError, asyncio.TimeoutError):
+    except (TimeoutError, OSError):
         return
     finally:
         if transport is not None:

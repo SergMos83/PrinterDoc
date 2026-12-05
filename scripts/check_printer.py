@@ -20,6 +20,11 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any, Literal
 
+from config.settings import (
+    OFFICES_FILE_PATH,
+    PRINTER_SCAN_COUNT,
+    PRINTER_START_OCTET,
+)
 from connectors.ews_hp import get_event_log, get_hp_snapshot
 from connectors.raw_print import send_raw_print
 from connectors.registry import (
@@ -33,11 +38,6 @@ from connectors.registry import (
     load_offices_table,
     parse_ips_argument,
     split_cli_tokens,
-)
-from config.settings import (
-    OFFICES_FILE_PATH,
-    PRINTER_SCAN_COUNT,
-    PRINTER_START_OCTET,
 )
 from reporting.builder import build_printer_report, save_report_to_file
 from storage.db import get_known_ips_for_office, save_scan_results

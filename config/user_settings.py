@@ -165,8 +165,7 @@ def _normalize(settings: UserSettings) -> UserSettings:
         defaults.gentle_delay_max,
         _MIN_DELAY_SECONDS,
     )
-    if maximum < minimum:
-        maximum = minimum
+    maximum = max(maximum, minimum)
     return UserSettings(
         db_path=_text(settings.db_path, defaults.db_path),
         reports_dir=_text(settings.reports_dir, defaults.reports_dir),

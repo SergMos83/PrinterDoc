@@ -172,7 +172,7 @@ def _field(label: str, value: str, label_width: int = _LABEL_WIDTH) -> str:
 
 
 def _format_toner_bar(
-    level: float | int | None,
+    level: float | None,
     state: str | None = None,
     width: int = 20,
     ascii_only: bool = False,

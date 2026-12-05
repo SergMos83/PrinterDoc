@@ -237,7 +237,7 @@ async def _fetch_page(session: aiohttp.ClientSession, url: str) -> str | None:
                 return None
             raw = await response.read()
             charset = response.charset
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+    except (TimeoutError, aiohttp.ClientError, OSError):
         return None
 
     return _decode_page(raw, charset)

@@ -225,7 +225,7 @@ def _persist_results(
 class RegistryView(ctk.CTkFrame):
     """Реестр принтеров: KPI, фильтры, поиск и сортируемая таблица."""
 
-    def __init__(self, master: Any, app: "PrintDoctorApp") -> None:
+    def __init__(self, master: Any, app: PrintDoctorApp) -> None:
         """Создать представление реестра и загрузить устройства из базы."""
         super().__init__(master, fg_color="transparent")
         self._app = app

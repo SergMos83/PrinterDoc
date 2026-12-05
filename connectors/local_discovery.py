@@ -119,7 +119,7 @@ async def _open_ports(
             _reader, writer = await asyncio.wait_for(
                 asyncio.open_connection(ip, port), timeout=timeout
             )
-        except (asyncio.TimeoutError, OSError):
+        except (TimeoutError, OSError):
             continue
         writer.close()
         with contextlib.suppress(OSError):

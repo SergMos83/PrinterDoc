@@ -55,7 +55,7 @@ async def send_raw_print(
         )
         writer.write(payload)
         await writer.drain()
-    except (asyncio.TimeoutError, OSError):
+    except (TimeoutError, OSError):
         return (False, _CONNECT_ERROR)
     finally:
         if writer is not None:

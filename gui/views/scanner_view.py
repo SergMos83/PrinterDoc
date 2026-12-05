@@ -163,7 +163,7 @@ def _persist_results(results: list[PrinterScanResult]) -> str | None:
 class ScannerView(ctk.CTkFrame):
     """Сканер сети: корпоративный поиск и локальный стенд."""
 
-    def __init__(self, master: Any, app: "PrintDoctorApp") -> None:
+    def __init__(self, master: Any, app: PrintDoctorApp) -> None:
         """Создать панели обоих режимов и таблицу результатов."""
         super().__init__(master, fg_color="transparent")
         self._app = app

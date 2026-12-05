@@ -74,7 +74,7 @@ def _parse_float(value: str, title: str) -> float:
 class SettingsView(ctk.CTkFrame):
     """Настройки приложения: тема, пути к данным и параметры опроса."""
 
-    def __init__(self, master: Any, app: "PrintDoctorApp") -> None:
+    def __init__(self, master: Any, app: PrintDoctorApp) -> None:
         """Создать страницу настроек и заполнить поля текущими значениями."""
         super().__init__(master, fg_color="transparent")
         self._app = app

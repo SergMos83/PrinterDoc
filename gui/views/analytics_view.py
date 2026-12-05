@@ -211,7 +211,7 @@ class _StackedBar(ctk.CTkCanvas):
 class AnalyticsView(ctk.CTkFrame):
     """Аналитика периода: сводки, светофор филиалов и таблица износа."""
 
-    def __init__(self, master: Any, app: "PrintDoctorApp") -> None:
+    def __init__(self, master: Any, app: PrintDoctorApp) -> None:
         """Создать представление аналитики и загрузить период по умолчанию."""
         super().__init__(master, fg_color="transparent")
         self._app = app

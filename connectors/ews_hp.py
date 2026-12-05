@@ -229,7 +229,7 @@ async def _fetch_xml(
             if response.status != 200:
                 return None
             xml_bytes = await response.read()
-    except (aiohttp.ClientError, asyncio.TimeoutError):
+    except (TimeoutError, aiohttp.ClientError):
         return None
 
     try:
@@ -269,7 +269,7 @@ async def is_jetdirect_open(ip: str) -> bool:
             asyncio.open_connection(ip, _JETDIRECT_PORT),
             timeout=_JETDIRECT_TIMEOUT,
         )
-    except (asyncio.TimeoutError, OSError):
+    except (TimeoutError, OSError):
         return False
 
     writer.close()
@@ -344,7 +344,7 @@ async def _read_http_status(
                 for name in _LOCK_EVIDENCE_HEADERS
             )
             body = await response.text(errors="ignore")
-    except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+    except (TimeoutError, aiohttp.ClientError, OSError):
         return 0, ""
     return status, f"{evidence} {body[:_LOCK_BODY_LIMIT]}"
 
@@ -449,7 +449,7 @@ async def _fetch_html_title_model(
                 if response.status != 200:
                     continue
                 page = await response.text(errors="ignore")
-        except (aiohttp.ClientError, asyncio.TimeoutError):
+        except (TimeoutError, aiohttp.ClientError):
             continue
 
         match = _HTML_TITLE_RE.search(page)
@@ -548,7 +548,7 @@ async def get_hp_snapshot(
             # update() — агрегированный вызов: собирает все доступные эндпоинты
             # и толерантен к отсутствию опциональных данных.
             data = await printer.update()
-        except (aiohttp.ClientConnectorError, OSError, asyncio.TimeoutError):
+        except (TimeoutError, aiohttp.ClientConnectorError, OSError):
             # Глубокий сон: EWS отключён, но порт прямой печати 9100 открыт.
             if await is_jetdirect_open(ip):
                 return minimal_online_snapshot(DEEP_SLEEP_STATUS)
@@ -1012,7 +1012,7 @@ async def get_event_log(ip: str) -> list[dict[str, Any]]:
                     response.raise_for_status()
                     xml_bytes = await response.read()
                     break
-            except (aiohttp.ClientError, asyncio.TimeoutError):
+            except (TimeoutError, aiohttp.ClientError):
                 continue
 
     # Ни одна схема не ответила — сетевой сбой: журнала нет, повторный

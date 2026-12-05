@@ -30,7 +30,7 @@ PROJECT_ROOT: Path = Path(__file__).resolve().parent.parent
 if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
-from config.settings import ICONS_DIR  # noqa: E402
+from config.settings import ICONS_DIR
 
 # Итоговый размер иконки в пикселях и коэффициент суперсэмплинга.
 ICON_SIZE: int = 20

@@ -2115,11 +2115,9 @@ def compute_device_health_metrics(
     * `hardware_errors` — число аппаратных ошибок периода (для отчётов).
     """
     pages = _int_or_none(period_pages) or 0
-    if pages < 0:
-        pages = 0
+    pages = max(pages, 0)
     days = _int_or_none(period_days) or 0
-    if days < 1:
-        days = 1
+    days = max(days, 1)
     errors = _int_or_none(hardware_errors) or 0
 
     spec = get_or_register_model_spec(

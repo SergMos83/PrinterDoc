@@ -466,7 +466,7 @@ async def _fetch_json(
                 if response.status != 200:
                     continue
                 text = await response.text(errors="ignore")
-        except (aiohttp.ClientError, asyncio.TimeoutError, OSError):
+        except (TimeoutError, aiohttp.ClientError, OSError):
             continue
         parsed = _loads_relaxed(text)
         if parsed is not None:

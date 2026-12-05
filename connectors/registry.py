@@ -831,7 +831,7 @@ async def _probe_tcp_route(
             asyncio.open_connection(target.ip, _TCP_PROBE_PORT),
             timeout=_TCP_PROBE_TIMEOUT,
         )
-    except asyncio.TimeoutError as exc:
+    except TimeoutError as exc:
         if await is_jetdirect_open(target.ip):
             return _deep_sleep_result(target)
         return _offline_result(target, exc, "OFFLINE")
@@ -876,7 +876,7 @@ async def _check_target(
             snapshot = await get_hp_snapshot(
                 target.ip, raise_network_errors=True
             )
-        except asyncio.TimeoutError as exc:
+        except TimeoutError as exc:
             return _offline_result(target, exc, "OFFLINE")
         except OSError as exc:
             status: Literal["OFFLINE", "NO_ROUTE"] = (
