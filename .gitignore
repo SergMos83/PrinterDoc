@@ -30,3 +30,7 @@ data/user_settings.json
 # --- Самообучающийся реестр нормативов моделей (создаётся из config/seed) ---
 # В Git хранится только seed-файл config/default_model_specs.json.
 data/model_specs.json
+
+# --- Артефакты сборки PyInstaller (PrintDoctor.spec) ---
+build/
+dist/

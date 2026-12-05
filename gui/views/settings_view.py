@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
+from config.settings import APP_NAME, APP_VERSION
 from config.user_settings import (
     THEME_DARK,
     THEME_LABELS,
@@ -51,6 +52,9 @@ _THEME_VALUES: tuple[str, ...] = (
     THEME_LABELS[THEME_LIGHT],
     THEME_LABELS[THEME_DARK],
 )
+
+# Подпись в самом низу страницы: имя продукта и версия релиза.
+_BRAND_LINE: str = f"{APP_NAME} • Версия {APP_VERSION}"
 
 
 def _parse_int(value: str, title: str) -> int:
@@ -265,7 +269,7 @@ class SettingsView(ctk.CTkFrame):
         )
 
     def _build_footer(self) -> None:
-        """Создать строку состояния и кнопку сохранения настроек."""
+        """Создать строку состояния, кнопку сохранения и подпись версии."""
         footer = ctk.CTkFrame(self, fg_color="transparent")
         footer.grid(row=3, column=0, sticky="ew")
         self._footer_status = ctk.CTkLabel(
@@ -286,6 +290,14 @@ class SettingsView(ctk.CTkFrame):
             text_color=theme.ON_ACCENT,
             command=self._save,
         ).pack(side="right")
+
+        ctk.CTkLabel(
+            self,
+            text=_BRAND_LINE,
+            anchor="w",
+            font=("Segoe UI", 9),
+            text_color=theme.TEXT_MUTED,
+        ).grid(row=4, column=0, sticky="w", pady=(6, 0))
 
     def _fill(self, settings: UserSettings) -> None:
         """Заполнить поля страницы значениями настроек."""

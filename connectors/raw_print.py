@@ -11,7 +11,7 @@ import contextlib
 
 # PJL-заголовок задания: имя задания и переключение на язык PCL.
 _PJL_HEADER: bytes = (
-    b'\x1b%-12345X@PJL JOB NAME="PrinterDoc Report"\r\n'
+    b'\x1b%-12345X@PJL JOB NAME="PrintDoctor Report"\r\n'
     b"@PJL ENTER LANGUAGE = PCL\r\n"
 )
 

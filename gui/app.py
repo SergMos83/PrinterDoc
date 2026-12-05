@@ -1,10 +1,10 @@
 # gui/app.py
 """Главное окно PrintDoctor: единое окно с боковой навигацией.
 
-Модуль реализует Этап 2.8: вместо разрозненных модальных окон приложение
-показывает одно окно с левой панелью навигации (~210 px) и областью
-содержимого, которая переключает четыре представления без открытия
-дополнительных top-level окон:
+Модуль реализует единое окно PrintDoctor: вместо разрозненных модальных
+окон приложение показывает одно окно с левой панелью навигации (~210 px) и
+областью содержимого, которая переключает четыре представления без
+открытия дополнительных top-level окон:
 
 * «Реестр принтеров» (`RegistryView`) — стартовая страница;
 * «Сканер и Стенд» (`ScannerView`);
@@ -49,7 +49,12 @@ from typing import Any
 import customtkinter as ctk
 from PIL import Image
 
-from config.settings import APP_ICON_FILE, APP_LOGO_FILE, DB_FILE_PATH
+from config.settings import (
+    APP_ICON_FILE,
+    APP_LOGO_FILE,
+    APP_NAME,
+    DB_FILE_PATH,
+)
 from config.user_settings import (
     UserSettings,
     load_user_settings,
@@ -64,9 +69,6 @@ from gui.views import (
     SettingsView,
 )
 from storage.db import init_db
-
-# Версия этапа в бейдже боковой панели.
-_VERSION: str = "Stage 2.8"
 
 # Идентификатор приложения Windows (`AppUserModelID`): с ним панель задач
 # группирует окно под иконкой PrintDoctor, а не под иконкой Python.
@@ -240,7 +242,7 @@ class PrintDoctorApp(ctk.CTk):
         self._settings: UserSettings = load_user_settings()
         theme.apply_appearance(self._settings.theme)
 
-        self.title("PrintDoctor — диагностика парка принтеров")
+        self.title(f"{APP_NAME} — диагностика парка принтеров")
         self.geometry("1460x900")
         self.minsize(1240, 760)
         self.configure(fg_color=theme.BACKGROUND)
@@ -301,7 +303,7 @@ class PrintDoctorApp(ctk.CTk):
             default_path = str(DB_FILE_PATH)
             if str(self._settings.db_path) == default_path:
                 messagebox.showerror(
-                    "PrintDoctor",
+                    APP_NAME,
                     "Не удалось открыть базу данных принтеров:\n"
                     f"{default_path}\n\n{exc}",
                     parent=self,
@@ -314,7 +316,7 @@ class PrintDoctorApp(ctk.CTk):
                 init_db()
             except (OSError, sqlite3.Error) as fallback_exc:
                 messagebox.showerror(
-                    "PrintDoctor",
+                    APP_NAME,
                     "Не удалось открыть пользовательскую базу:\n"
                     f"{self._settings.db_path}\n{exc}\n\n"
                     "База по умолчанию тоже недоступна:\n"
@@ -352,7 +354,7 @@ class PrintDoctorApp(ctk.CTk):
         self.set_status("Готово")
 
     def _build_sidebar(self) -> None:
-        """Создать левую панель с названием, версией и кнопками разделов."""
+        """Создать левую панель с названием и кнопками разделов."""
         sidebar = ctk.CTkFrame(
             self,
             width=_SIDEBAR_WIDTH,
@@ -362,10 +364,10 @@ class PrintDoctorApp(ctk.CTk):
         sidebar.grid(row=0, column=0, sticky="nsw")
         sidebar.grid_propagate(False)
         sidebar.grid_columnconfigure(0, weight=1)
-        sidebar.grid_rowconfigure(6, weight=1)
+        sidebar.grid_rowconfigure(5, weight=1)
 
         header = ctk.CTkFrame(sidebar, fg_color="transparent")
-        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(18, 2))
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(18, 14))
         self._logo_image = _load_app_logo()
         if self._logo_image is not None:
             ctk.CTkLabel(
@@ -377,25 +379,14 @@ class PrintDoctorApp(ctk.CTk):
             ).pack(side="left", padx=(0, 8))
         ctk.CTkLabel(
             header,
-            text="PrintDoctor",
+            text=APP_NAME,
             anchor="w",
             font=("Segoe UI", 20, "bold"),
             text_color=theme.TEXT_PRIMARY,
         ).pack(side="left")
 
-        ctk.CTkLabel(
-            sidebar,
-            text=_VERSION,
-            anchor="w",
-            height=24,
-            corner_radius=12,
-            font=("Segoe UI", 10, "bold"),
-            text_color=theme.TEXT_MUTED,
-            fg_color=theme.SURFACE_ALT,
-        ).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 16))
-
         self._nav_buttons: dict[str, ctk.CTkButton] = {}
-        for index, (name, icon) in enumerate(_NAV_ITEMS, start=2):
+        for index, (name, icon) in enumerate(_NAV_ITEMS, start=1):
             button = ctk.CTkButton(
                 sidebar,
                 text=f"  {name}",
@@ -426,7 +417,7 @@ class PrintDoctorApp(ctk.CTk):
             text_color=theme.TEXT_MUTED,
             font=("Segoe UI", 11),
             command=self.open_log_dialog,
-        ).grid(row=7, column=0, sticky="ew", padx=10, pady=(0, 16))
+        ).grid(row=6, column=0, sticky="ew", padx=10, pady=(0, 16))
 
     def _build_views(self) -> None:
         """Создать четыре представления и скрыть все, кроме реестра."""
@@ -693,7 +684,7 @@ class PrintDoctorApp(ctk.CTk):
         собранные снимки сохраняются.
         """
         if self._task_running and not messagebox.askyesno(
-            "PrintDoctor",
+            APP_NAME,
             "Выполняется фоновая задача. Прервать её и закрыть приложение?",
             parent=self,
         ):

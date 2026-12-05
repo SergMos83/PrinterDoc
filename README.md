@@ -1,2 +1,2 @@
-# PrinterDoc
+# PrintDoctor
 Printer Diagnostic Tool

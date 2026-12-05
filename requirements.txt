@@ -1,5 +1,5 @@
 # requirements.txt
-# Зависимости проекта PrinterDoc (Windows 11, Python 3.12, .venv).
+# Зависимости проекта PrintDoctor (Windows 11, Python 3.12, .venv).
 
 aiohttp==3.14.5
 aiohpprinter==3.7.0
