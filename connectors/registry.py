@@ -39,6 +39,7 @@ from config.settings import (
 from config.user_settings import load_user_settings
 from connectors.ews_hp import (
     DEEP_SLEEP_STATUS,
+    fill_snapshot_from_snmp,
     get_event_log,
     get_hp_snapshot,
     is_jetdirect_open,
@@ -795,19 +796,24 @@ def _offline_result(
     )
 
 
-def _deep_sleep_result(target: PrinterTarget) -> PrinterScanResult:
+async def _deep_sleep_result(target: PrinterTarget) -> PrinterScanResult:
     """Собрать ONLINE-результат для аппарата в глубоком сне.
 
     Используется, когда встроенный веб-сервер не отвечает, но открыт порт
     прямой печати 9100: принтер в сети, поэтому статус — `ONLINE`, а не
-    `OFFLINE`. Снимок минимальный (без телеметрии), ранее известные модель
-    и серийный номер сохраняются в базе смарт-слиянием, `missed_scans`
-    сбрасывается.
+    `OFFLINE`. Минимальный снимок дополняется универсальным SNMP-опросом
+    по RFC 3805 (`fill_snapshot_from_snmp`): Printer-MIB отдаёт модель,
+    серийный номер, пробег, MAC, тонер, барабан и активные ошибки консоли
+    даже при выключенном EWS. Ранее известные поля сохраняются в базе
+    смарт-слиянием, `missed_scans` сбрасывается.
     """
+    snapshot = await fill_snapshot_from_snmp(
+        minimal_online_snapshot(DEEP_SLEEP_STATUS), target.ip
+    )
     return PrinterScanResult(
         target=target,
         status="ONLINE",
-        data=minimal_online_snapshot(DEEP_SLEEP_STATUS),
+        data=snapshot,
         error_detail=None,
     )
 
@@ -826,10 +832,11 @@ async def _probe_tcp_route(
     узел доступен по сети, но принтер не отвечает на порту 80. Перед
     возвратом `OFFLINE` выполняется быстрая проверка порта прямой печати
     9100 (таймаут 1,5 с): открытый порт даёт статус `ONLINE` с состоянием
-    `Deep Sleep (TCP 9100)`, поэтому спящий аппарат не накапливает
-    пропущенные сканирования и не уходит в автоархив. Системные ошибки
-    отсутствия маршрута (`winerror` 1231/10051/10065, `ENETUNREACH`,
-    `EHOSTUNREACH`) дают `NO_ROUTE` без проверки 9100.
+    `Deep Sleep (TCP 9100)` и телеметрией из Printer-MIB (SNMP), поэтому
+    спящий аппарат не накапливает пропущенные сканирования и не уходит в
+    автоархив. Системные ошибки отсутствия маршрута (`winerror`
+    1231/10051/10065, `ENETUNREACH`, `EHOSTUNREACH`) дают `NO_ROUTE` без
+    проверки 9100.
     """
     try:
         _, writer = await asyncio.wait_for(
@@ -838,7 +845,7 @@ async def _probe_tcp_route(
         )
     except TimeoutError as exc:
         if await is_jetdirect_open(target.ip):
-            return _deep_sleep_result(target)
+            return await _deep_sleep_result(target)
         return _offline_result(target, exc, "OFFLINE")
     except OSError as exc:
         # `ConnectionRefusedError` — тоже `OSError`, но маршрут существует.
@@ -846,7 +853,7 @@ async def _probe_tcp_route(
             "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
         )
         if status == "OFFLINE" and await is_jetdirect_open(target.ip):
-            return _deep_sleep_result(target)
+            return await _deep_sleep_result(target)
         return _offline_result(target, exc, status)
 
     writer.close()
@@ -933,7 +940,11 @@ async def _attach_events(
     Дополнить результат опроса журналом событий и списком новых ошибок.
 
     Журнал запрашивается только для ONLINE-целей: для остальных статусов
-    результат возвращается без изменений. Аппараты в глубоком сне
+    результат возвращается без изменений. Если аппарат опрошен по
+    Printer-MIB (RFC 3805) и снимок содержит ключ `snmp_events`, события
+    берутся из него: у Kyocera, Brother, Canon, Pantum, Xerox и Ricoh нет
+    LEDM-журнала HP, а активные сообщения консоли уже нормализованы
+    `connectors.snmp_printer_mib`. Аппараты в глубоком сне
     (`Deep Sleep (TCP 9100)`) и с закрытым паролем EWS
     (`EWS Locked (401/403)`) журнал не отдают, поэтому для них запрос
     пропускается — иначе каждая такая цель ждала бы полный таймаут EWS.
@@ -947,13 +958,18 @@ async def _attach_events(
 
     snapshot = result.data or {}
     status = str(snapshot.get("status") or "")
-    if status.startswith(_NO_EVENT_LOG_STATUSES):
+    snmp_events = snapshot.get("snmp_events")
+    if isinstance(snmp_events, list):
+        events = [
+            event for event in snmp_events if isinstance(event, dict)
+        ]
+    elif status.startswith(_NO_EVENT_LOG_STATUSES):
         # Журнал у спящего аппарата и закрытого EWS недоступен: не тратим
         # таймаут запроса и оставляем `events` / `new_errors` пустыми.
         return result
-
-    async with semaphore:
-        events = await get_event_log(result.target.ip)
+    else:
+        async with semaphore:
+            events = await get_event_log(result.target.ip)
     result.events = events
 
     if check_db_delta:

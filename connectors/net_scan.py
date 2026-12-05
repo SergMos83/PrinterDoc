@@ -6,6 +6,13 @@ XML-ответы EWS разбираются `defusedxml.ElementTree` (защит
 `scan_ips` изолированы друг от друга, поэтому сбой одного узла не прерывает
 `asyncio.gather` и не закрывает общий `SnmpEngine` под работающими
 задачами.
+
+Стандартные OID Printer-MIB / HOST-RESOURCES-MIB и SNMP-реквизиты по
+умолчанию берутся из универсального сборщика `connectors.snmp_printer_mib`,
+поэтому точечный фоллбэк и полный опрос по RFC 3805 используют один набор
+констант. MAC-адрес найденного по SNMP аппарата читается из таблицы
+`ifPhysAddress` функцией `query_printer_mac` и попадает в
+`PrinterCandidate.mac`: инженер видит адрес ещё до открытия карточки.
 """
 
 import asyncio
@@ -28,17 +35,22 @@ from pysnmp.hlapi.v3arch.asyncio import (
     get_cmd,
 )
 
+from connectors.snmp_printer_mib import (
+    HR_DEVICE_DESCR_OID,
+    PRT_GENERAL_SERIAL_NUMBER_OID,
+    PRT_MARKER_LIFE_COUNT_INDEX_OID,
+    SNMP_DEFAULT_COMMUNITY,
+    SNMP_MIB_TIMEOUT,
+    SNMP_MP_MODELS,
+    SYS_DESCR_OID,
+    query_printer_mac,
+)
+
 IDENTIFY_CONCURRENCY_DEFAULT: int = 20
 
-SYS_DESCR_OID: str = "1.3.6.1.2.1.1.1.0"
-
-# Стандартные OID Printer-MIB / HOST-RESOURCES-MIB для точечного фоллбэка,
-# когда HTTP/HTTPS парсеры EWS (LEDM, Marvell, Samsung SWS) не смогли
-# определить модель: интерфейс закрыт паролем (401/403), отключён или
-# аппарат другого вендора.
-HR_DEVICE_DESCR_OID: str = "1.3.6.1.2.1.25.3.2.1.3.1"
-PRT_MARKER_LIFE_COUNT_OID: str = "1.3.6.1.2.1.43.10.2.1.4.1.1"
-PRT_GENERAL_SERIAL_NUMBER_OID: str = "1.3.6.1.2.1.43.5.1.1.17.1"
+# Индексированный OID `prtMarkerLifeCount` первого маркера: фоллбэк читает
+# общий пробег точечным GET-запросом.
+PRT_MARKER_LIFE_COUNT_OID: str = PRT_MARKER_LIFE_COUNT_INDEX_OID
 
 # Порядок опроса OID фоллбэка и их подписи (используются в «сыром
 # отпечатке» устройства и в диагностических выгрузках).
@@ -49,15 +61,8 @@ SNMP_FALLBACK_OIDS: tuple[tuple[str, str], ...] = (
     ("prtGeneralSerialNumber", PRT_GENERAL_SERIAL_NUMBER_OID),
 )
 
-# Версии SNMP (`mpModel`): 1 — v2c (основная), 0 — v1 (фоллбэк для старых
-# JetDirect, которые не понимают v2c).
-SNMP_MP_MODELS: tuple[int, ...] = (1, 0)
-
-# Community по умолчанию: у парка принтеров офиса SNMP обычно открыт «public».
-SNMP_DEFAULT_COMMUNITY: str = "public"
-
 # Таймаут одного SNMP-запроса фоллбэка по умолчанию, секунды.
-SNMP_FALLBACK_TIMEOUT: float = 1.5
+SNMP_FALLBACK_TIMEOUT: float = SNMP_MIB_TIMEOUT
 
 # Тексты ответов pysnmp на отсутствующий OID: такие значения не являются
 # данными принтера и не попадают в снимок.
@@ -481,7 +486,9 @@ async def identify_printer(
     Порядок проверки:
     1. Если known_open_ports is None — проверить порты [80, 443, 9100] через tcp_probe.
     2. Опросить SNMP sysDescr (UDP 161). Если ответ содержит известного вендора
-       или открыт порт 9100 — вернуть PrinterCandidate с source="snmp".
+       или открыт порт 9100 — вернуть PrinterCandidate с source="snmp";
+       MAC-адрес аппарата читается из таблицы `ifPhysAddress` (Printer-MIB /
+       IF-MIB), чтобы инженер видел его ещё до открытия карточки.
     3. Если открыты порты 80 или 443 — попробовать получить MakeAndModel из HP EWS XML
        и вернуть PrinterCandidate с source="http".
     4. Если открыт порт 9100 (JetDirect), но SNMP/HTTP не ответили — вернуть
@@ -507,9 +514,13 @@ async def identify_printer(
     if sys_descr is not None:
         vendor = _detect_vendor(sys_descr)
         if vendor is not None or port_9100_open:
+            # MAC берётся из стандартной таблицы ifPhysAddress: поле
+            # `PrinterCandidate.mac` заполняется до открытия карточки, а
+            # необязательный ответ не мешает опознанию аппарата.
             return PrinterCandidate(
                 ip=ip,
                 model=_parse_snmp_model(sys_descr),
+                mac=await query_printer_mac(ip, timeout=timeout),
                 vendor=vendor,
                 open_ports=open_ports,
                 source="snmp",

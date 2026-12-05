@@ -17,6 +17,14 @@
 (`1200dpi`, `600mm`, `2GB`) отбрасываются, одиночные упоминания в тексте —
 тоже.
 
+Разметка работает не только для HP: распознаются коды Kyocera (`M2040`,
+`M2540`, `P2235`, `FS1040`, `FS1120`, `TASKALFA`), Brother (`HL`, `DCP`,
+`MFC`, `L2350DW`), Canon (`LBP`, `MF`, `MF4410`), Pantum (`M6500`,
+`P2500`) и Xerox (`B205`, `B215`, `3020`, `3260`). Семейные обозначения
+без цифр (`HL`, `MFC`, `LBP`, `FS`, `TASKALFA`) и числовые серии Xerox
+принимаются только при наличии названия вендора в том же тексте, поэтому
+«MF» или «1200» из чужого мануала тегом модели не становятся.
+
 Поиск по умолчанию строгий (`search_manuals(strict_model=True)`): если в
 индексе есть мануал самой модели аппарата, в выдаче остаются только его
 страницы, поэтому мануал чужого принтера (например, CP4025) не засоряет
@@ -191,6 +199,58 @@ _SERIES_CODE_RE: re.Pattern[str] = re.compile(r"\b\d{3,4}[A-Za-z]{1,4}\b")
 
 # Разбор токена на буквенный префикс, цифры и буквенный суффикс.
 _MODEL_TOKEN_PARTS_RE: re.Pattern[str] = re.compile(r"([A-Za-z]*)(\d+)([A-Za-z]*)")
+
+# Семейные обозначения линеек без цифр: Brother HL/DCP/MFC, Canon LBP/MF,
+# Kyocera FS/ECOSYS/TASKALFA. Тег принимается, только если в том же тексте
+# есть название вендора линейки, поэтому «MF» или «FS» из документации
+# другого производителя тегом модели не становятся.
+_FAMILY_TAG_VENDORS: dict[str, tuple[str, ...]] = {
+    "HL": ("brother",),
+    "DCP": ("brother",),
+    "MFC": ("brother",),
+    "LBP": ("canon", "i-sensys"),
+    "MF": ("canon", "i-sensys"),
+    "FS": ("kyocera",),
+    "ECOSYS": ("kyocera",),
+    "TASKALFA": ("kyocera",),
+}
+
+# Регулярное выражение семейных тегов: длинные обозначения проверяются
+# первыми, чтобы «MFC» не распознавалось как «MF». Lookaround вместо `\b`,
+# потому что в именах файлов тег стоит рядом с «_» (`brother_mfc_...`).
+_FAMILY_TOKEN_RE: re.Pattern[str] = re.compile(
+    r"(?<![0-9A-Za-z])(?:"
+    + "|".join(sorted(_FAMILY_TAG_VENDORS, key=len, reverse=True))
+    + r")(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+
+# Семейный код модели: префикс линейки и цифры через дефис или слитно —
+# `FS-1040`, `MFC-L2750DW`, `LBP2900`. Пробел разделителем не считается:
+# иначе «FS 1200 листов» из характеристик становилось бы тегом модели.
+# Границы заданы lookaround-проверками, потому что `\b` в именах файлов
+# (`kyocera_fs-1040_sm`) не срабатывает: «_» тоже символ слова.
+_FAMILY_MODEL_RE: re.Pattern[str] = re.compile(
+    r"(?<![0-9A-Za-z])"
+    r"(HL|DCP|MFC|LBP|MF|FS|ECOSYS|TASKALFA)"
+    r"[-_]?(\d{2,4}[A-Za-z]{0,4})"
+    r"(?![0-9A-Za-z])",
+    re.IGNORECASE,
+)
+
+# Вендоры, у которых модель может обозначаться только цифрами (Xerox
+# 3020, 3260). Числовые серии других производителей неоднозначны, поэтому
+# принимаются только при наличии этого названия в тексте.
+_NUMERIC_MODEL_VENDORS: tuple[str, ...] = ("xerox",)
+
+# Числовой код модели: ровно четыре цифры (3020, 3260, 3610). Lookaround
+# вместо `\b`: в именах файлов цифры стоят рядом с «_» (`xerox_3020_sm`).
+_NUMERIC_MODEL_RE: re.Pattern[str] = re.compile(
+    r"(?<![0-9A-Za-z])\d{4}(?![0-9A-Za-z])"
+)
+
+# Диапазон годов: «2024» в колофоне мануала — не модель аппарата.
+_NUMERIC_YEAR_RANGE: tuple[int, int] = (1900, 2099)
 
 # Слова пользовательского запроса: всё, кроме букв и цифр, — разделитель.
 _QUERY_SPLIT_RE: re.Pattern[str] = re.compile(r"[\W_]+", re.UNICODE)
@@ -403,15 +463,102 @@ def _is_plausible_model_token(token: str) -> bool:
     return suffix.lower() not in _NON_MODEL_SUFFIXES
 
 
+def _is_numeric_model_token(token: str) -> bool:
+    """Проверить, что четырёхзначное число похоже на код модели (Xerox).
+
+    Отбрасываются года (1900–2099) и круглые значения (1200, 2400, 3000):
+    они встречаются в характеристиках печати и объёме лотка чаще, чем в
+    обозначении аппарата. Оставшиеся числа (`3020`, `3260`, `3610`) —
+    теги числовых серий Xerox.
+    """
+    text = str(token).strip()
+    if len(text) != 4 or not text.isdigit():
+        return False
+    value = int(text)
+    if _NUMERIC_YEAR_RANGE[0] <= value <= _NUMERIC_YEAR_RANGE[1]:
+        return False
+    return value % 100 != 0
+
+
+def _family_tokens(text: str) -> set[str]:
+    """Извлечь семейные теги линеек: `HL`, `DCP`, `MFC`, `LBP`, `MF`, `FS`.
+
+    Тег принимается, только если в том же тексте есть название вендора
+    линейки (`Brother`, `Canon`, `Kyocera`): так «HL» из мануала Brother
+    становится тегом, а случайное «MF» в документации другого
+    производителя — нет.
+    """
+    lowered = str(text or "").casefold()
+    tokens: set[str] = set()
+    for token in _FAMILY_TOKEN_RE.findall(lowered):
+        upper = token.upper()
+        vendors = _FAMILY_TAG_VENDORS.get(upper, ())
+        if any(vendor in lowered for vendor in vendors):
+            tokens.add(upper)
+    return tokens
+
+
+def _family_model_tokens(text: str) -> set[str]:
+    """Собрать теги семейных кодов моделей (`FS-1040` → `FS1040`).
+
+    Часть производителей пишет код через дефис (`FS-1040`,
+    `MFC-L2750DW`), часть слитно (`FS1040`). Пробел разделителем не
+    считается, иначе «FS 1200 листов» из характеристик превращалось бы в
+    тег модели.
+    """
+    return {
+        f"{family}{digits}".upper()
+        for family, digits in _FAMILY_MODEL_RE.findall(str(text or ""))
+    }
+
+
+def _numeric_model_tokens(text: str) -> set[str]:
+    """Извлечь числовые коды моделей Xerox (`3020`, `3260`) из текста.
+
+    Чисто числовые обозначения неоднозначны (разрешение печати, объём
+    лотка, год), поэтому такие теги принимаются только в мануалах Xerox.
+    """
+    lowered = str(text or "").casefold()
+    if not any(vendor in lowered for vendor in _NUMERIC_MODEL_VENDORS):
+        return set()
+    return {
+        token
+        for token in _NUMERIC_MODEL_RE.findall(str(text or ""))
+        if _is_numeric_model_token(token)
+    }
+
+
+def _is_model_tag(token: str) -> bool:
+    """Проверить, что токен — тег модели любого поддерживаемого вендора.
+
+    Поддерживаются коды с буквенным префиксом (`M2040`, `FS1040`, `B205`),
+    семейные обозначения (`HL`, `MFC`, `LBP`, `TASKALFA`), семейные коды
+    через дефис (`FS1040`, `MFCL2750DW`) и числовые серии Xerox (`3020`).
+    """
+    upper = str(token).strip().upper()
+    if not upper:
+        return False
+    if upper in _FAMILY_TAG_VENDORS:
+        return True
+    if _FAMILY_MODEL_RE.fullmatch(upper) is not None:
+        return True
+    if _is_plausible_model_token(upper):
+        return True
+    return _is_numeric_model_token(upper)
+
+
 def extract_model_tokens(pages: Sequence[str]) -> list[str]:
     """Извлечь теги моделей принтеров из текста первых страниц PDF.
 
-    Токены ищутся двумя шаблонами: коды с буквенным префиксом (`M521`,
-    `M1536dnf`) и числовые серии (`137fnw`, `4003dn`). Тегом становится
-    только токен, встретившийся минимум на `_MIN_MODEL_HITS` страницах:
-    одиночные упоминания обычно относятся к расходным материалам и
-    форматам бумаги. Возвращается не более `_MAX_MODEL_TAGS` тегов в
-    порядке убывания частоты, в верхнем регистре.
+    Токены ищутся шаблонами кодов с буквенным префиксом (`M521`,
+    `M1536dnf`, `M2040`, `FS1040`, `B205`), числовых серий (`137fnw`,
+    `4003dn`), семейных обозначений (`HL`, `DCP`, `MFC`, `LBP`, `MF`,
+    `FS`, `TASKALFA`) и числовых серий Xerox (`3020`, `3260`). Тегом
+    становится только токен, встретившийся минимум на `_MIN_MODEL_HITS`
+    страницах: одиночные упоминания обычно относятся к расходным
+    материалам и форматам бумаги. Возвращается не более
+    `_MAX_MODEL_TAGS` тегов в порядке убывания частоты, в верхнем
+    регистре.
     """
     counts: Counter[str] = Counter()
     for text in pages:
@@ -421,8 +568,11 @@ def extract_model_tokens(pages: Sequence[str]) -> list[str]:
         page_tokens.update(
             token.upper() for token in _SERIES_CODE_RE.findall(text)
         )
+        page_tokens.update(_family_tokens(text))
+        page_tokens.update(_family_model_tokens(text))
+        page_tokens.update(_numeric_model_tokens(text))
         for token in page_tokens:
-            if _is_plausible_model_token(token):
+            if _is_model_tag(token):
                 counts[token] += 1
 
     ranked = [
@@ -443,18 +593,24 @@ def _filename_model_tokens(pdf_path: Path) -> list[str]:
 
     Имя разбирается как текст: разделители `_`, `-`, точки и пробелы
     заменяются пробелами, поэтому `hp_laserjet_pro_mfp_m521_sm.pdf` даёт
-    тег `M521`. Теги файла приоритетнее тегов текста: инженер называет
-    мануал по модели аппарата, даже если титул PDF распознан без кода.
-    Возвращается не более `_MAX_MODEL_TAGS` тегов в верхнем регистре.
+    тег `M521`, `kyocera_fs-1040_sm.pdf` — `FS1040`, а
+    `brother_mfc_l2750dw_sm.pdf` — `MFC` и `L2750DW`. Распознаются коды
+    HP, Kyocera, Brother, Canon, Pantum, Xerox и Ricoh. Теги файла
+    приоритетнее тегов текста: инженер называет мануал по модели
+    аппарата, даже если титул PDF распознан без кода. Возвращается не
+    более `_MAX_MODEL_TAGS` тегов в верхнем регистре.
     """
     stem = re.sub(r"[\W_]+", " ", pdf_path.stem, flags=re.UNICODE)
     tokens: list[str] = []
     for token in (
         *_MODEL_CODE_RE.findall(stem),
         *_SERIES_CODE_RE.findall(stem),
+        *sorted(_family_tokens(pdf_path.stem)),
+        *sorted(_family_model_tokens(pdf_path.stem)),
+        *sorted(_numeric_model_tokens(pdf_path.stem)),
     ):
         upper = token.upper()
-        if _is_plausible_model_token(upper) and upper not in tokens:
+        if _is_model_tag(upper) and upper not in tokens:
             tokens.append(upper)
     return tokens[:_MAX_MODEL_TAGS]
 
@@ -735,18 +891,28 @@ def _build_match_query(text: str, operator: str = " AND ") -> str:
 def _model_tokens_from_hint(model_hint: str | None) -> list[str]:
     """Выделить токены модели из подписи аппарата.
 
-    `"HP LaserJet Pro M521dn"` превращается в `["M521DN"]`: служебные
-    слова без цифр моделью не считаются. Токены используются для
-    приоритезации мануалов своей модели в `search_manuals`.
+    `"HP LaserJet Pro M521dn"` превращается в `["M521DN"]`, а
+    `"Brother MFC-L2750DW"` — в `["MFC", "MFCL2750DW", "L2750DW"]`:
+    служебные слова без цифр моделью не считаются, но семейные
+    обозначения линеек (`HL`, `DCP`, `MFC`, `LBP`, `MF`, `FS`,
+    `TASKALFA`) сохраняются, чтобы мануал, названный только по линейке,
+    совпадал с аппаратом. Токены используются для приоритезации мануалов
+    своей модели в `search_manuals`.
     """
     text = str(model_hint or "")
     if not text.strip():
         return []
-    tokens = {*_MODEL_CODE_RE.findall(text), *_SERIES_CODE_RE.findall(text)}
+    tokens = {
+        *_MODEL_CODE_RE.findall(text),
+        *_SERIES_CODE_RE.findall(text),
+        *_family_tokens(text),
+        *_family_model_tokens(text),
+        *_numeric_model_tokens(text),
+    }
     return [
         token.upper()
         for token in tokens
-        if _is_plausible_model_token(token.upper())
+        if _is_model_tag(token.upper())
     ]
 
 

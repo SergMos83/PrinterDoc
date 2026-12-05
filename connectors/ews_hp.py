@@ -10,11 +10,15 @@ XML-бомб и внешних сущностей, снятие предупре
 
 Когда HTTP/HTTPS парсеры EWS (LEDM, Marvell, Samsung SWS) не смогли
 определить модель (интерфейс закрыт паролем `401/403`, отключён или
-аппарат другого вендора), снимок дополняется точечным SNMPv1/v2c-запросом
-`connectors.net_scan.get_snmp_printer_identity`: модель, общий пробег и
-серийный номер берутся из стандартных OID Printer-MIB /
-HOST-RESOURCES-MIB (`hrDeviceDescr`, `sysDescr`, `prtMarkerLifeCount`,
-`prtGeneralSerialNumber`) вместо статуса «Неизвестная модель».
+аппарат другого вендора), снимок дополняется универсальным опросом по
+RFC 3805 (`connectors.snmp_printer_mib.query_printer_mib`): модель, общий
+пробег и серийный номер берутся из `hrDeviceDescr`, `sysDescr`,
+`prtMarkerLifeCount` и `prtGeneralSerialNumber`, MAC-адрес — из
+`ifPhysAddress`, тонер и барабан — из `prtMarkerSuppliesTable`, активные
+ошибки консоли — из `prtAlertTable`. Поэтому Kyocera, Brother, Canon,
+Pantum, Xerox и Ricoh получают уровень тонера, MAC, Drum и критические
+коды ошибок без вендор-специфичных API, а вместо «Неизвестная модель»
+сохраняется реальное название аппарата.
 
 Функция `collect_raw_fingerprint` собирает «сырой отпечаток» незнакомого
 устройства (статусы и заголовки HTTP/HTTPS, фрагменты HTML/JSON-ответов,
@@ -46,10 +50,10 @@ from connectors.ews_legacy import (
 from connectors.ews_sws import get_sws_snapshot
 from connectors.net_scan import (
     SNMP_FALLBACK_OIDS,
-    get_snmp_printer_identity,
     query_snmp_values,
     tcp_probe,
 )
+from connectors.snmp_printer_mib import query_printer_mib
 
 # Содержимое тега <title> главной страницы EWS (без учёта регистра).
 _HTML_TITLE_RE: re.Pattern[str] = re.compile(
@@ -398,22 +402,134 @@ def minimal_online_snapshot(
     return snapshot
 
 
-async def _fill_from_snmp(
+async def _fill_from_printer_mib(
+    snapshot: dict[str, Any],
+    ip: str,
+) -> dict[str, Any] | None:
+    """Дополнить снимок телеметрией RFC 3805 Printer-MIB (SNMPv1/v2c).
+
+    Фоллбэк выполняется, когда HTTP/HTTPS парсеры EWS (LEDM, Marvell,
+    Samsung SWS) не смогли отдать данные: интерфейс закрыт паролем
+    (401/403), отключён производителем, отвечает незнакомым HTML/XML или
+    аппарат другого вендора (Kyocera, Brother, Canon, Pantum, Xerox,
+    Ricoh). Заполняются только пустые поля: модель, пробег, серийный
+    номер, MAC, тонер и барабан, счётчик замятий и статус; дополнительно
+    добавляются ключи `supplies` (все расходники), `alerts` (активные
+    сообщения консоли) и `snmp_events` (критичные ошибки для журнала
+    `device_events`).
+
+    Возвращает изменённый снимок либо `None`, если аппарат не ответил по
+    SNMP (порт 161/UDP закрыт, community отличается от `public`).
+    """
+    mib = await query_printer_mib(ip)
+    if mib is None:
+        return None
+
+    model = str(snapshot.get("model") or "").strip()
+    mib_model = str(mib.get("model") or "").strip()
+    if not model and mib_model:
+        snapshot["model"] = mib_model
+
+    page_count = snapshot.get("page_count")
+    has_pages = (
+        isinstance(page_count, int)
+        and not isinstance(page_count, bool)
+        and page_count > 0
+    )
+    mib_pages = mib.get("page_count")
+    has_mib_pages = (
+        isinstance(mib_pages, int)
+        and not isinstance(mib_pages, bool)
+        and mib_pages > 0
+    )
+    if not has_pages and has_mib_pages:
+        snapshot["page_count"] = mib_pages
+    usage = snapshot.get("usage")
+    if (
+        isinstance(usage, dict)
+        and has_mib_pages
+        and not usage.get("total_pages")
+    ):
+        usage["total_pages"] = mib_pages
+
+    details = snapshot.get("device_info")
+    device_info: dict[str, Any] = (
+        dict(details) if isinstance(details, dict) else {}
+    )
+    mib_details = mib.get("device_info")
+    mib_info: dict[str, Any] = (
+        mib_details if isinstance(mib_details, dict) else {}
+    )
+    for key in (
+        "serial_number",
+        "mac_address",
+        "product_number",
+        "firmware",
+        "hostname",
+    ):
+        if str(device_info.get(key) or "").strip():
+            continue
+        incoming = str(mib_info.get(key) or "").strip()
+        if incoming:
+            device_info[key] = incoming
+    snapshot["device_info"] = device_info
+
+    toner = snapshot.get("toner")
+    toner_values: dict[str, Any] = (
+        dict(toner) if isinstance(toner, dict) else {}
+    )
+    mib_toner = mib.get("toner")
+    if isinstance(mib_toner, dict):
+        for key, info in mib_toner.items():
+            toner_values.setdefault(key, info)
+    snapshot["toner"] = toner_values
+
+    jams = snapshot.get("jams")
+    jams_values: dict[str, Any] = (
+        dict(jams) if isinstance(jams, dict) else {}
+    )
+    mib_jams = mib.get("jams")
+    if isinstance(mib_jams, dict):
+        for key, value in mib_jams.items():
+            jams_values.setdefault(key, value)
+    if jams_values:
+        snapshot["jams"] = jams_values
+
+    alerts = mib.get("alerts")
+    alert_list: list[Any] = alerts if isinstance(alerts, list) else []
+    mib_status = str(mib.get("status") or "").strip()
+    current_status = str(snapshot.get("status") or "").strip()
+    has_critical = any(
+        isinstance(alert, dict) and alert.get("critical")
+        for alert in alert_list
+    )
+    if mib_status and (not current_status or has_critical):
+        # Критичное сообщение консоли важнее служебных статусов
+        # `EWS Locked (401/403)` и `Deep Sleep (TCP 9100)`.
+        snapshot["status"] = mib_status
+
+    snapshot["supplies"] = mib.get("supplies") or []
+    snapshot["alerts"] = alert_list
+    snapshot["snmp_events"] = mib.get("snmp_events") or []
+    return snapshot
+
+
+async def fill_snapshot_from_snmp(
     snapshot: dict[str, Any],
     ip: str,
 ) -> dict[str, Any]:
-    """Дополнить снимок моделью, пробегом и серийным номером из SNMPv1/v2c.
+    """Дополнить снимок данными SNMP: Printer-MIB (RFC 3805) и пробег.
 
-    Фоллбэк выполняется, когда HTTP/HTTPS парсеры EWS (LEDM, Marvell,
-    Samsung SWS) не смогли определить модель: интерфейс закрыт паролем
-    (401/403), отключён производителем или аппарат другого вендора.
-    Запрашиваются стандартные OID Printer-MIB / HOST-RESOURCES-MIB
-    (`hrDeviceDescr`, `sysDescr`, `prtMarkerLifeCount`,
-    `prtGeneralSerialNumber`), поэтому вместо «Неизвестная модель» в
-    `PrinterScanResult` попадает реальное название аппарата, а общий
-    пробег и серийный номер сохраняются в истории `storage.db`.
+    Универсальный фоллбэк для случаев, когда HTTP/HTTPS EWS не дал
+    телеметрию: закрытый паролем интерфейс (`401/403`), незнакомый
+    HTML/XML, аппарат другого вендора или режим «только JetDirect 9100».
+    Запрашивается Printer-MIB v2 (`_fill_from_printer_mib`): модель,
+    серийный номер, общий пробег, MAC, тонер, барабан, активные ошибки
+    консоли. Уже известные поля снимка не перезаписываются.
 
-    Уже известные значения не перезаписываются. Если устройство не
+    Функция пропускает SNMP, если снимок уже содержит модель, пробег,
+    серийный номер и расходные материалы: полный опрос HP EWS дешевле и
+    точнее, лишний UDP-запрос к аппарату не нужен. Если устройство не
     ответило на SNMP-запросы, снимок возвращается без изменений.
     """
     model = str(snapshot.get("model") or "").strip()
@@ -424,42 +540,21 @@ async def _fill_from_snmp(
         and page_count > 0
     )
     details = snapshot.get("device_info")
-    device_info: dict[str, Any] = (
-        dict(details) if isinstance(details, dict) else {}
+    serial_number = (
+        str(details.get("serial_number") or "").strip()
+        if isinstance(details, dict)
+        else ""
     )
-    serial_number = str(device_info.get("serial_number") or "").strip()
+    toner = snapshot.get("toner")
+    has_toner = isinstance(toner, dict) and bool(toner)
 
-    if model and has_pages and serial_number:
+    if model and has_pages and serial_number and has_toner:
         return snapshot
 
-    identity = await get_snmp_printer_identity(ip)
-    if identity is None:
+    merged = await _fill_from_printer_mib(snapshot, ip)
+    if merged is None:
         return snapshot
-
-    if not model:
-        snmp_model = str(identity.get("model") or "").strip()
-        if snmp_model:
-            snapshot["model"] = snmp_model
-
-    snmp_pages = identity.get("page_count")
-    if (
-        not has_pages
-        and isinstance(snmp_pages, int)
-        and not isinstance(snmp_pages, bool)
-        and snmp_pages > 0
-    ):
-        snapshot["page_count"] = snmp_pages
-        usage = snapshot.get("usage")
-        if isinstance(usage, dict) and not usage.get("total_pages"):
-            usage["total_pages"] = snmp_pages
-
-    if not serial_number:
-        snmp_serial = str(identity.get("serial_number") or "").strip()
-        if snmp_serial:
-            device_info["serial_number"] = snmp_serial
-            snapshot["device_info"] = device_info
-
-    return snapshot
+    return merged
 
 
 async def _read_http_status(
@@ -670,11 +765,14 @@ async def get_hp_snapshot(
        `Deep Sleep (TCP 9100)`; ранее известные модель и серийный номер
        сохраняются в базе смарт-слиянием.
 
-    Пустые модель, общий пробег и серийный номер дополняются
-    SNMPv1/v2c-фоллбэком (`_fill_from_snmp`): если HTTP/HTTPS парсеры
-    модель не дали (закрытый EWS `401/403`, аппарат другого вендора),
-    стандартные OID `hrDeviceDescr`/`sysDescr`, `prtMarkerLifeCount` и
-    `prtGeneralSerialNumber` заполняют снимок, поэтому в
+    Пустые модель, общий пробег, серийный номер, MAC и тонер дополняются
+    универсальным SNMP-фоллбэком (`fill_snapshot_from_snmp`): если
+    HTTP/HTTPS парсеры данных не дали (закрытый EWS `401/403`, незнакомый
+    HTML/XML, аппарат другого вендора, режим «только JetDirect 9100»),
+    стандартные OID Printer-MIB (RFC 3805) дают модель, пробег, серийный
+    номер, MAC-адрес, уровень тонера и барабана, а также активные ошибки
+    консоли. Поэтому Kyocera, Brother, Canon, Pantum, Xerox и Ricoh
+    получают ту же телеметрию, что и HP через EWS, и в
     `PrinterScanResult` не попадает «Неизвестная модель».
 
     Параметр `raise_network_errors` управляет обработкой сетевых сбоев:
@@ -700,8 +798,13 @@ async def get_hp_snapshot(
             data = await printer.update()
         except (TimeoutError, aiohttp.ClientConnectorError, OSError):
             # Глубокий сон: EWS отключён, но порт прямой печати 9100 открыт.
+            # Данные при этом часто доступны по SNMP (Printer-MIB), поэтому
+            # минимальный снимок сразу дополняется моделью, пробегом,
+            # тонером и активными ошибками консоли.
             if await is_jetdirect_open(ip):
-                return minimal_online_snapshot(DEEP_SLEEP_STATUS)
+                return await fill_snapshot_from_snmp(
+                    minimal_online_snapshot(DEEP_SLEEP_STATUS), ip
+                )
             # Сетевой сбой: пакетному опросу нужно исходное исключение,
             # чтобы отличить отсутствие маршрута (NO_ROUTE) от OFFLINE.
             if raise_network_errors:
@@ -726,7 +829,7 @@ async def get_hp_snapshot(
             locked_snapshot = await _locked_ews_snapshot(session, ip)
             if locked_snapshot is not None:
                 # EWS закрыт паролем: модель, пробег и S/N добываются по SNMP.
-                return await _fill_from_snmp(locked_snapshot, ip)
+                return await fill_snapshot_from_snmp(locked_snapshot, ip)
             return {"error": "offline"}
 
         # Если библиотека сообщает, что принтер не в сети — пробуем SWS
@@ -740,10 +843,13 @@ async def get_hp_snapshot(
                 return sws_snapshot
             locked_snapshot = await _locked_ews_snapshot(session, ip)
             if locked_snapshot is not None:
-                # EWS закрыт паролем: модель, пробег и S/N добываются по SNMP.
-                return await _fill_from_snmp(locked_snapshot, ip)
+                # EWS закрыт паролем: телеметрия добывается по Printer-MIB.
+                return await fill_snapshot_from_snmp(locked_snapshot, ip)
             if await is_jetdirect_open(ip):
-                return minimal_online_snapshot(DEEP_SLEEP_STATUS)
+                # JetDirect 9100 без EWS: снимок дополняется по RFC 3805.
+                return await fill_snapshot_from_snmp(
+                    minimal_online_snapshot(DEEP_SLEEP_STATUS), ip
+                )
             if raise_network_errors:
                 try:
                     await printer.status()
@@ -1124,13 +1230,15 @@ async def get_hp_snapshot(
             "jams": jams,
         }
 
-        # --- SNMPv1/v2c фоллбэк (LEDM, Marvell и SWS модель не дали) ---
-        # Аппарат ответил по сети, но модель осталась пустой: EWS закрыт
-        # паролем, не поддерживает LEDM/SWS или принадлежит другому
-        # вендору. Стандартные OID Printer-MIB / HOST-RESOURCES-MIB дают
-        # модель, общий пробег и серийный номер, поэтому в
-        # `PrinterScanResult` не попадает «Неизвестная модель».
-        snapshot = await _fill_from_snmp(snapshot, ip)
+        # --- SNMP-фоллбэк RFC 3805 (LEDM, Marvell и SWS данных не дали) ---
+        # Аппарат ответил по сети, но телеметрия осталась неполной: EWS закрыт
+        # паролем, не поддерживает LEDM/SWS или принадлежит другому вендору.
+        # Printer-MIB v2 даёт модель, общий пробег, серийный номер, MAC,
+        # тонер, барабан и активные ошибки консоли (Kyocera, Brother, Canon,
+        # Pantum, Xerox, Ricoh), поэтому в `PrinterScanResult` не попадает
+        # «Неизвестная модель», а журнал `device_events` получает коды
+        # вендорских ошибок.
+        snapshot = await fill_snapshot_from_snmp(snapshot, ip)
 
         # IP-камера, видеорегистратор или сетевое оборудование ответили на
         # порту 80 HTML-страницей, но телеметрии принтера нет (в том числе

@@ -69,6 +69,9 @@ datas = [entry for entry in datas if not _is_user_data(entry[0])]
 # --- Скрытые импорты ------------------------------------------------------
 # `defusedxml` разбирает XML EWS, `openpyxl` — Excel-реестр и сводки,
 # `PIL` — иконки интерфейса, `aiohttp`/`pysnmp` — сетевой опрос принтеров,
+# `connectors.snmp_printer_mib` — универсальный сбор по Printer-MIB v2
+# (RFC 3805: тонер, барабан, MAC, активные ошибки консоли у Kyocera,
+# Brother, Canon, Pantum, Xerox и Ricoh),
 # `pypdf` — постраничное чтение PDF-мануалов (`storage/manuals_db.py`).
 hiddenimports: list[str] = [
     "customtkinter",
@@ -81,6 +84,7 @@ hiddenimports: list[str] = [
     "aiohttp",
     "pysnmp",
     "pysnmp.hlapi.v3arch.asyncio",
+    "connectors.snmp_printer_mib",
     "pypdf",
     "pypdf.errors",
 ]
