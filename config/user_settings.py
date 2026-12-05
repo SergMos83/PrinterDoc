@@ -21,15 +21,22 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
-from config.settings import APP_DIR, USER_SETTINGS_FILE
+from config.settings import (
+    DB_FILE_PATH,
+    OFFICES_FILE_PATH,
+    REPORTS_DIR,
+    USER_SETTINGS_FILE,
+)
 
 # Активный путь к файлу пользовательских настроек.
 USER_SETTINGS_PATH: Path = USER_SETTINGS_FILE
 
 # Значения по умолчанию для путей и параметров опроса.
-_DEFAULT_DB_PATH: str = str(APP_DIR / "data" / "printdoctor.db")
-_DEFAULT_REPORTS_DIR: str = str(APP_DIR / "reports")
-_DEFAULT_OFFICES_FILE: str = str(APP_DIR / "data" / "offices.csv")
+# Пути берутся из `config.settings`, где они привязаны к `APP_DIR` (каталог
+# рядом с `.exe` в сборке PyInstaller), поэтому все значения абсолютные.
+_DEFAULT_DB_PATH: str = str(DB_FILE_PATH)
+_DEFAULT_REPORTS_DIR: str = str(REPORTS_DIR)
+_DEFAULT_OFFICES_FILE: str = str(OFFICES_FILE_PATH)
 _DEFAULT_START_OCTET: int = 50
 _DEFAULT_SCAN_COUNT: int = 4
 _DEFAULT_GENTLE_DELAY_MIN: float = 2.0

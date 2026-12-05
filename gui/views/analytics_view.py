@@ -184,6 +184,16 @@ class _StackedBar(ctk.CTkCanvas):
         self._segments = list(segments)
         self._redraw()
 
+    def apply_theme(self) -> None:
+        """Перекрасить фон полосы под текущую тему и перерисовать её.
+
+        Цвета сегментов хранятся уже разрешёнными строками, поэтому после
+        смены темы вызывающий код передаёт новые значения через
+        `set_segments`; фон canvas обновляется здесь же.
+        """
+        self.configure(bg=theme.resolve(theme.SURFACE))
+        self._redraw()
+
     def _redraw(self) -> None:
         """Перерисовать сегменты полосы по текущей ширине виджета."""
         self.delete("all")
@@ -580,7 +590,15 @@ class AnalyticsView(ctk.CTkFrame):
         self._tier2_tree.configure(yscrollcommand=scrollbar.set)
 
     def apply_theme(self) -> None:
-        """Перекрасить теги таблиц аналитики под текущую тему."""
+        """Перекрасить таблицы, полосы и сводные легенды под текущую тему.
+
+        `ttk.Treeview` не понимает пары цветов, поэтому теги строк
+        перекрашиваются вручную. `_StackedBar` рисуется на canvas и хранит
+        разрешённые цвета сегментов, поэтому полосы перерисовываются, а
+        сводные карточки и блоки «Топ-5» пересобираются из уже загруженных
+        данных (`_fill_summary`, `_fill_leaders`) — так легенды и полосы
+        сразу получают цвета новой темы.
+        """
         colors = theme.row_colors()
         if hasattr(self, "_branch_tree"):
             self._branch_tree.tag_configure("even", background=colors["alternate"])
@@ -597,6 +615,14 @@ class AnalyticsView(ctk.CTkFrame):
             self._tier2_tree.tag_configure(
                 "errors", foreground=theme.status_colors("OFFLINE")["text"]
             )
+        for name in ("_pages_bar", "_errors_bar"):
+            bar = getattr(self, name, None)
+            if bar is not None:
+                bar.apply_theme()
+        if self._data:
+            self._fill_summary()
+            if hasattr(self, "_usage_leaders"):
+                self._fill_leaders()
 
     def refresh(self) -> None:
         """Перечитать аналитику периода и светофор филиалов из SQLite."""
@@ -1130,6 +1156,12 @@ class AnalyticsView(ctk.CTkFrame):
             summary.column_dimensions["A"].width = 32
             summary.column_dimensions["B"].width = 90
             workbook.save(path)
+        except PermissionError:
+            self._set_status(
+                "Файл открыт в Excel — закройте его и повторите экспорт",
+                error=True,
+            )
+            return
         except OSError as exc:
             self._set_status(f"Экспорт: {exc}", error=True)
             return

@@ -22,6 +22,7 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from tkinter import messagebox
 
 import customtkinter as ctk
 
@@ -118,8 +119,21 @@ class ExportSuccessDialog(ctk.CTkToplevel):
         self.focus_force()
 
     def _open_file(self) -> None:
-        """Открыть сохранённый XLSX-файл в Excel и закрыть окно."""
-        os.startfile(str(self._filepath))
+        """Открыть сохранённый XLSX-файл в Excel и закрыть окно.
+
+        Если ассоциация `.xlsx` не настроена или файл уже удалён из
+        каталога отчётов, `os.startfile` выбрасывает `OSError`: окно
+        остаётся открытым, а пользователь видит сообщение об ошибке.
+        """
+        try:
+            os.startfile(str(self._filepath))
+        except OSError as exc:
+            messagebox.showerror(
+                "Выгрузка в Excel",
+                f"Не удалось открыть файл:\n{self._filepath}\n\n{exc}",
+                parent=self,
+            )
+            return
         self.destroy()
 
     def _open_folder(self) -> None:

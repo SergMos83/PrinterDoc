@@ -27,15 +27,19 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from config.settings import APP_DIR
+from config.settings import APP_DIR, DEFAULT_MODEL_SPECS_FILE
 
 # Каталог локальных данных приложения (реестр нормативов создаётся здесь).
 DATA_DIR: Path = APP_DIR / "data"
 
-# Отслеживаемый Git seed-файл с нормативами распространённых моделей HP.
-DEFAULT_MODEL_SPECS_PATH: Path = APP_DIR / "config" / "default_model_specs.json"
+# Встроенный seed-файл с нормативами распространённых моделей HP.
+# Файл только читается, поэтому в сборке PyInstaller берётся из
+# `RESOURCE_DIR` (`sys._MEIPASS`) и не зависит от каталога `.exe`.
+DEFAULT_MODEL_SPECS_PATH: Path = DEFAULT_MODEL_SPECS_FILE
 
 # Самообучающийся реестр нормативов (локальный файл, не отслеживается Git).
+# Приложение дописывает в него новые модели, поэтому файл лежит рядом с
+# приложением в `APP_DIR`.
 MODEL_SPECS_PATH: Path = DATA_DIR / "model_specs.json"
 
 # Нормативы уровней техники: tier → (tier, rec_monthly_pages, fuser_limit).

@@ -35,17 +35,26 @@
 from __future__ import annotations
 
 import asyncio
+import ctypes
 import sqlite3
+import sys
 import threading
 from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
+from dataclasses import replace
 from datetime import datetime
-from tkinter import ttk
+from tkinter import TclError, messagebox, ttk
 from typing import Any
 
 import customtkinter as ctk
+from PIL import Image
 
-from config.user_settings import UserSettings, load_user_settings
+from config.settings import APP_ICON_FILE, APP_LOGO_FILE, DB_FILE_PATH
+from config.user_settings import (
+    UserSettings,
+    load_user_settings,
+    save_user_settings,
+)
 from gui import theme
 from gui.views import (
     AnalyticsView,
@@ -58,6 +67,10 @@ from storage.db import init_db
 
 # Версия этапа в бейдже боковой панели.
 _VERSION: str = "Stage 2.8"
+
+# Идентификатор приложения Windows (`AppUserModelID`): с ним панель задач
+# группирует окно под иконкой PrintDoctor, а не под иконкой Python.
+_APP_USER_MODEL_ID: str = "PrintDoctor.Desktop.1"
 
 # Ширина боковой панели навигации, px.
 _SIDEBAR_WIDTH: int = 210
@@ -96,6 +109,40 @@ _CTRL_VIRTUAL_EVENTS: dict[int, str] = {
 _CTRL_LATIN_KEYSYMS: frozenset[str] = frozenset(
     {"a", "c", "v", "x", "A", "C", "V", "X"}
 )
+
+
+def _configure_taskbar_identity() -> None:
+    """Задать Windows `AppUserModelID` до создания окна приложения.
+
+    Без явного идентификатора панель задач и меню «Пуск» группируют окно
+    Python-процесса и показывают иконку интерпретатора. Вызов выполняется
+    только на Windows и безопасно пропускается, если Win32 API недоступен
+    (`AttributeError`) или вызов завершился ошибкой (`OSError`).
+    """
+    if sys.platform != "win32" or not hasattr(ctypes, "windll"):
+        return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            _APP_USER_MODEL_ID
+        )
+    except (AttributeError, OSError):
+        return
+
+
+def _load_app_logo() -> ctk.CTkImage | None:
+    """Загрузить мини-логотип 32×32 px для заголовка боковой панели.
+
+    Логотип берётся из `APP_LOGO_FILE` (`assets/icons/logo_32.png`). Если
+    файл отсутствует (сборка без ресурсов) или повреждён, возвращается
+    `None`, и заголовок «PrintDoctor» показывается без картинки.
+    """
+    try:
+        with Image.open(APP_LOGO_FILE) as source:
+            logo = source.convert("RGBA").copy()
+    except (OSError, ValueError):
+        return None
+    return ctk.CTkImage(light_image=logo, dark_image=logo, size=(32, 32))
+
 
 
 class ScanLogDialog(ctk.CTkToplevel):
@@ -181,8 +228,15 @@ class PrintDoctorApp(ctk.CTk):
     """Единое окно PrintDoctor: боковая навигация и четыре представления."""
 
     def __init__(self) -> None:
-        """Создать окно, боковую панель, представления и фоновый цикл."""
+        """Создать окно, боковую панель, представления и фоновый цикл.
+
+        Если база данных недоступна и резервный путь по умолчанию тоже не
+        открывается, окно уничтожается без traceback, а `main()` не
+        запускает `mainloop()`: пользователь видит только сообщение об
+        ошибке.
+        """
         super().__init__()
+        self._startup_failed: bool = False
         self._settings: UserSettings = load_user_settings()
         theme.apply_appearance(self._settings.theme)
 
@@ -190,6 +244,7 @@ class PrintDoctorApp(ctk.CTk):
         self.geometry("1460x900")
         self.minsize(1240, 760)
         self.configure(fg_color=theme.BACKGROUND)
+        self._apply_window_icon()
 
         self._style = ttk.Style()
         theme.apply_treeview_theme(self._style, self._settings.theme)
@@ -204,11 +259,76 @@ class PrintDoctorApp(ctk.CTk):
 
         self._loop: asyncio.AbstractEventLoop = asyncio.new_event_loop()
 
-        init_db()
+        if not self._prepare_database():
+            self._startup_failed = True
+            self.destroy()
+            return
+
         self._build_layout()
         self.bind_all("<Control-KeyPress>", self._on_ctrl_keypress)
         self._start_async_loop()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+    @property
+    def startup_failed(self) -> bool:
+        """Показать, что приложение не смогло открыть базу при старте."""
+        return self._startup_failed
+
+    def _apply_window_icon(self) -> None:
+        """Установить иконку окна и панели задач из `APP_ICON_FILE`.
+
+        Ошибки чтения `.ico` (нет файла в сборке, неверный формат) не
+        мешают запуску: окно открывается со стандартной иконкой Tk.
+        """
+        try:
+            self.iconbitmap(str(APP_ICON_FILE))
+        except (OSError, TclError):
+            return
+
+    def _prepare_database(self) -> bool:
+        """Открыть базу приложения и вернуть признак успешного старта.
+
+        Если пользовательская база (например, на сетевом диске) не
+        открывается, приложение возвращается к базе по умолчанию рядом с
+        `.exe` и сохраняет исправленный путь в файл настроек. Когда
+        недоступна и она, показывается сообщение об ошибке, и приложение
+        закрывается без traceback.
+        """
+        try:
+            init_db()
+            return True
+        except (OSError, sqlite3.Error) as exc:
+            default_path = str(DB_FILE_PATH)
+            if str(self._settings.db_path) == default_path:
+                messagebox.showerror(
+                    "PrintDoctor",
+                    "Не удалось открыть базу данных принтеров:\n"
+                    f"{default_path}\n\n{exc}",
+                    parent=self,
+                )
+                return False
+
+            fallback = replace(self._settings, db_path=default_path)
+            try:
+                save_user_settings(fallback)
+                init_db()
+            except (OSError, sqlite3.Error) as fallback_exc:
+                messagebox.showerror(
+                    "PrintDoctor",
+                    "Не удалось открыть пользовательскую базу:\n"
+                    f"{self._settings.db_path}\n{exc}\n\n"
+                    "База по умолчанию тоже недоступна:\n"
+                    f"{default_path}\n{fallback_exc}",
+                    parent=self,
+                )
+                return False
+
+            self._settings = fallback
+            self.log_line(
+                f"База недоступна ({exc}); включена база по умолчанию: "
+                f"{default_path}"
+            )
+            return True
 
     @property
     def task_running(self) -> bool:
@@ -244,13 +364,24 @@ class PrintDoctorApp(ctk.CTk):
         sidebar.grid_columnconfigure(0, weight=1)
         sidebar.grid_rowconfigure(6, weight=1)
 
+        header = ctk.CTkFrame(sidebar, fg_color="transparent")
+        header.grid(row=0, column=0, sticky="ew", padx=16, pady=(18, 2))
+        self._logo_image = _load_app_logo()
+        if self._logo_image is not None:
+            ctk.CTkLabel(
+                header,
+                text="",
+                image=self._logo_image,
+                width=32,
+                height=32,
+            ).pack(side="left", padx=(0, 8))
         ctk.CTkLabel(
-            sidebar,
+            header,
             text="PrintDoctor",
             anchor="w",
             font=("Segoe UI", 20, "bold"),
             text_color=theme.TEXT_PRIMARY,
-        ).grid(row=0, column=0, sticky="w", padx=16, pady=(18, 2))
+        ).pack(side="left")
 
         ctk.CTkLabel(
             sidebar,
@@ -536,7 +667,15 @@ class PrintDoctorApp(ctk.CTk):
             if not future.done():
                 self.after(_POLL_DELAY_MS, poll)
                 return
-            on_done(future.result())
+            try:
+                result = future.result()
+                on_done(result)
+            except Exception as exc:  # noqa: BLE001 - Tkinter-колбэк не должен падать
+                self.set_status(f"Ошибка фоновой задачи: {exc}", error=True)
+                self.log_line(
+                    "Ошибка обработки результата фоновой задачи: "
+                    f"{type(exc).__name__}: {exc}"
+                )
 
         self.after(_POLL_DELAY_MS, poll)
 
@@ -547,7 +686,18 @@ class PrintDoctorApp(ctk.CTk):
         return asyncio.run_coroutine_threadsafe(coroutine, self._loop)
 
     def _on_close(self) -> None:
-        """Остановить фоновые операции, цикл событий и закрыть приложение."""
+        """Остановить фоновые операции, цикл событий и закрыть приложение.
+
+        Пока выполняется фоновая задача, закрытие подтверждается: отмена
+        общего `threading.Event` останавливает сканирование, а уже
+        собранные снимки сохраняются.
+        """
+        if self._task_running and not messagebox.askyesno(
+            "PrintDoctor",
+            "Выполняется фоновая задача. Прервать её и закрыть приложение?",
+            parent=self,
+        ):
+            return
         self._cancel_event.set()
         if self._loop.is_running():
             self._loop.call_soon_threadsafe(self._loop.stop)
@@ -555,8 +705,17 @@ class PrintDoctorApp(ctk.CTk):
 
 
 def main() -> None:
-    """Запустить десктопное приложение PrintDoctor."""
+    """Запустить десктопное приложение PrintDoctor.
+
+    Перед созданием окна задаётся `AppUserModelID` Windows, чтобы панель
+    задач и меню «Пуск» брали иконку PrintDoctor. Если база данных не
+    открылась даже по резервному пути, окно уже уничтожено, и цикл событий
+    Tk не запускается — приложение завершается без traceback.
+    """
+    _configure_taskbar_identity()
     app = PrintDoctorApp()
+    if app.startup_failed:
+        return
     app.mainloop()
 
 

@@ -1,10 +1,54 @@
 # config/settings.py
-"""Глобальные константы проекта PrinterDoc."""
+"""Глобальные константы проекта PrinterDoc.
 
+Модуль разделяет два каталога, чтобы приложение одинаково работало и из
+исходного дерева, и из сборки PyInstaller:
+
+* `APP_DIR` — изменяемые данные пользователя (база SQLite, файл настроек,
+  реестр офисов, отчёты). В замороженной сборке это каталог рядом с `.exe`,
+  поэтому база и настройки не теряются при перезапуске программы;
+* `RESOURCE_DIR` — встроенные read-only ресурсы (иконки и seed-справочники).
+  PyInstaller распаковывает их в `sys._MEIPASS`, а в исходном дереве они
+  лежат прямо в корне репозитория.
+"""
+
+from __future__ import annotations
+
+import sys
 from pathlib import Path
 
-# Базовый каталог проекта (корень репозитория)
-APP_DIR: Path = Path(__file__).resolve().parent.parent
+
+def _detect_app_dir() -> Path:
+    """Вернуть каталог изменяемых данных приложения.
+
+    В замороженной сборке PyInstaller (`sys.frozen`) `__file__` указывает
+    внутрь временного каталога распаковки, поэтому данные пользователя
+    сохраняются рядом с исполняемым файлом (`Path(sys.executable).parent`).
+    При запуске из исходников возвращается корень репозитория — два уровня
+    выше `config/settings.py`.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent.parent
+
+
+def _detect_resource_dir(app_dir: Path) -> Path:
+    """Вернуть каталог встроенных read-only ресурсов.
+
+    PyInstaller складывает `datas` во временный каталог `sys._MEIPASS`,
+    поэтому иконки и seed-JSON читаются оттуда. В исходном дереве ресурсы
+    лежат в корне проекта, поэтому используется `app_dir`.
+    """
+    if getattr(sys, "frozen", False):
+        return Path(getattr(sys, "_MEIPASS", app_dir))
+    return app_dir
+
+
+# Каталог изменяемых данных пользователя (рядом с `.exe` в сборке).
+APP_DIR: Path = _detect_app_dir()
+
+# Каталог встроенных read-only ресурсов (иконки и seed-справочники).
+RESOURCE_DIR: Path = _detect_resource_dir(APP_DIR)
 
 # Таймаут HTTP-запросов к встроенному веб-серверу (EWS) принтера, секунды
 EWS_TIMEOUT: int = 10
@@ -43,8 +87,11 @@ PRINTER_START_OCTET: int = 50
 # Количество последовательных IP-адресов для опроса (по умолчанию .50–.53)
 PRINTER_SCAN_COUNT: int = 4
 
-# Путь к таблице локаций (реестру офисов) по умолчанию
-OFFICES_FILE_PATH: Path = Path("data/offices.csv")
+# Путь к таблице локаций (реестру офисов) по умолчанию.
+# Абсолютный путь от `APP_DIR`: в сборке PyInstaller файл лежит рядом с `.exe`,
+# поэтому относительный путь `data/offices.csv` не зависел бы от рабочего
+# каталога процесса и терялся при запуске из ярлыка.
+OFFICES_FILE_PATH: Path = APP_DIR / "data" / "offices.csv"
 
 # Путь к файлу базы данных парка принтеров (SQLite) по умолчанию
 DB_FILE_PATH: Path = APP_DIR / "data" / "printdoctor.db"
@@ -53,17 +100,32 @@ DB_FILE_PATH: Path = APP_DIR / "data" / "printdoctor.db"
 REPORTS_DIR: Path = APP_DIR / "reports"
 
 # Путь к файлу пользовательских настроек (правится окном «Настройки»).
-# Файл лежит в каталоге приложения, поэтому настройки сохраняются и в
-# исходном дереве проекта, и в сборке PyInstaller `--onedir`.
+# Файл лежит рядом с приложением (`APP_DIR`), поэтому настройки сохраняются
+# и в исходном дереве проекта, и в сборке PyInstaller рядом с `.exe`.
 USER_SETTINGS_FILE: Path = APP_DIR / "data" / "user_settings.json"
 
 # Каталог статических ресурсов интерфейса (иконки боковой панели, картинки).
-ASSETS_DIR: Path = APP_DIR / "assets"
+# Ресурсы только читаются, поэтому берутся из `RESOURCE_DIR` (`sys._MEIPASS`).
+ASSETS_DIR: Path = RESOURCE_DIR / "assets"
 
 # Каталог PNG-иконок панели навигации: файлы генерируются скриптом
 # `scripts/build_icons.py` в двух вариантах оформления — `*_light.png`
 # (тёмный штрих для светлой темы) и `*_dark.png` (светлый штрих для тёмной).
 ICONS_DIR: Path = ASSETS_DIR / "icons"
+
+# Многослойная иконка приложения (16/32/48/256 px) для заголовка окна и
+# панели задач Windows.
+APP_ICON_FILE: Path = ICONS_DIR / "app_icon.ico"
+
+# Мини-логотип 32×32 px для заголовка боковой панели.
+APP_LOGO_FILE: Path = ICONS_DIR / "logo_32.png"
+
+# Встроенный seed-справочник нормативов моделей HP (read-only ресурс).
+# Локальный самообучающийся реестр `data/model_specs.json` остаётся в
+# `APP_DIR`, потому что приложение дописывает в него новые модели.
+DEFAULT_MODEL_SPECS_FILE: Path = (
+    RESOURCE_DIR / "config" / "default_model_specs.json"
+)
 
 # Ключевые слова заголовков веб-интерфейсов, которые НЕ являются принтерами:
 # IP-камеры, видеорегистраторы, сетевое оборудование и гипервизоры. Такой

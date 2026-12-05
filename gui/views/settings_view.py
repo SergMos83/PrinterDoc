@@ -346,6 +346,15 @@ class SettingsView(ctk.CTkFrame):
         try:
             save_user_settings(updated)
         except OSError as exc:
+            self._theme_switch.set(
+                THEME_LABELS.get(self._settings.theme, _THEME_VALUES[1])
+            )
+            messagebox.showerror(
+                "Настройки",
+                "Не удалось сохранить тему оформления:\n"
+                f"{USER_SETTINGS_PATH}\n\n{exc}",
+                parent=self,
+            )
             self._set_status(f"Тема не сохранена: {exc}", error=True)
             return
 
@@ -364,6 +373,12 @@ class SettingsView(ctk.CTkFrame):
         try:
             save_user_settings(settings)
         except OSError as exc:
+            messagebox.showerror(
+                "Настройки",
+                "Не удалось сохранить файл настроек:\n"
+                f"{USER_SETTINGS_PATH}\n\n{exc}",
+                parent=self,
+            )
             self._set_status(f"Не удалось сохранить настройки: {exc}", True)
             return
 
