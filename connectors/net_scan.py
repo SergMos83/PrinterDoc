@@ -1,13 +1,20 @@
 # connectors/net_scan.py
-"""Модуль асинхронного сканирования подсети и поиска сетевых принтеров."""
+"""Модуль асинхронного сканирования подсети и поиска сетевых принтеров.
+
+XML-ответы EWS разбираются `defusedxml.ElementTree` (защита от XML-бомб и
+внешних сущностей, снятие предупреждений Bandit B314/B405). Воркеры
+`scan_ips` изолированы друг от друга, поэтому сбой одного узла не прерывает
+`asyncio.gather` и не закрывает общий `SnmpEngine` под работающими
+задачами.
+"""
 
 import asyncio
 import contextlib
 import ipaddress
 import re
-import xml.etree.ElementTree as ET
 
 import aiohttp
+import defusedxml.ElementTree as ET
 from pydantic import BaseModel, Field
 from pysnmp.hlapi.v3arch.asyncio import (
     CommunityData,
@@ -219,6 +226,11 @@ async def _query_hp_ews_model(
     Перебирает веб-порты из ports (443 -> https, 80 -> http) и запрашивает
     /DevMgmt/ProductConfigDyn.xml. Возвращает ("HP", model) либо None,
     если XML недоступен или не содержит непустой тег MakeAndModel.
+
+    Разбор выполняется `defusedxml.ElementTree`; кроме `ET.ParseError`
+    подавляются `ValueError` (базовый класс исключений `defusedxml`),
+    `KeyError` и `AttributeError`, поэтому повреждённый XML прошивки не
+    прерывает сканирование подсети.
     """
     timeout_settings = aiohttp.ClientTimeout(total=timeout)
 
@@ -243,7 +255,7 @@ async def _query_hp_ews_model(
 
             try:
                 root = ET.fromstring(xml_bytes)
-            except ET.ParseError:
+            except (ET.ParseError, ValueError, KeyError, AttributeError):
                 continue
 
             # Ищем тег по локальному имени: namespace у разных прошивок отличается
@@ -347,12 +359,16 @@ async def scan_ips(
     1. Если ips пуст — вернуть пустой список.
     2. Если ports is None, использовать [80, 443, 9100].
     3. Под семафором concurrency параллельно проверить порты каждого IP
-       через tcp_probe.
+       через tcp_probe; сбой отдельного узла даёт пустой список портов и
+       не прерывает скан остальных адресов.
     4. Для хостов с хотя бы одним открытым портом вызвать
        identify_printer(ip, known_open_ports=open_ports, timeout=identify_timeout,
-       snmp_engine=engine) под вторым семафором identify_concurrency.
+       snmp_engine=engine) под вторым семафором identify_concurrency; ошибка
+       опроса узла считается отсутствием принтера.
     5. Использовать один общий SnmpEngine() на весь скан и обязательно вызвать
-       engine.close_dispatcher() в блоке finally.
+       engine.close_dispatcher() в блоке finally. Воркеры изолированы
+       безопасными обёртками, поэтому диспетчер не закрывается, пока
+       задачи-соседи ещё используют движок.
     6. Вернуть список найденных PrinterCandidate, отсортированный по IPv4Address(c.ip).
     """
     if not ips:
@@ -388,14 +404,46 @@ async def scan_ips(
                 snmp_engine=engine,
             )
 
+    async def _safe_probe_host(ip: str) -> tuple[str, list[int]]:
+        """Проверить хост, не прерывая скан всей подсети при его сбое.
+
+        Исключение одной корутины внутри `asyncio.gather` немедленно
+        пробрасывается наружу, после чего блок `finally` закрывает
+        `SnmpEngine.close_dispatcher()`, пока задачи-соседи ещё работают с
+        движком. Поэтому ошибка узла превращается в пустой список портов.
+        """
+        try:
+            return await _probe_host(ip)
+        except Exception:  # noqa: BLE001 - один узел не должен ронять скан
+            return ip, []
+
+    async def _safe_identify_host(
+        ip: str,
+        open_ports: list[int],
+        engine: SnmpEngine,
+    ) -> PrinterCandidate | None:
+        """Опознать хост, считая сбой узла отсутствием принтера.
+
+        Сбой опроса одного узла (SNMP, EWS, TCP) не должен обрывать
+        `asyncio.gather`: остальные кандидаты продолжают проверяться, а
+        общий `SnmpEngine` не закрывается раньше времени.
+        """
+        try:
+            return await _identify_host(ip, open_ports, engine)
+        except Exception:  # noqa: BLE001 - один узел не должен ронять скан
+            return None
+
     engine = SnmpEngine()
     try:
-        probed = await asyncio.gather(*(_probe_host(ip) for ip in ips))
+        probed = await asyncio.gather(*(_safe_probe_host(ip) for ip in ips))
         targets: list[tuple[str, list[int]]] = [
             (ip, open_ports) for ip, open_ports in probed if open_ports
         ]
         identified = await asyncio.gather(
-            *(_identify_host(ip, open_ports, engine) for ip, open_ports in targets)
+            *(
+                _safe_identify_host(ip, open_ports, engine)
+                for ip, open_ports in targets
+            )
         )
     finally:
         engine.close_dispatcher()
@@ -533,14 +581,20 @@ async def _get_arp_ips(interface_ip: str | None = None) -> list[str]:
     адреса (.255) и мультикаст 224.0.0.0/4 отбрасываются.
 
     Возвращает уникальный список IP-строк, отсортированный по возрастанию адреса.
+    Если утилиты `arp` нет в системе (`FileNotFoundError`), возвращается
+    пустой список: сканирование продолжается без таблицы соседей.
     """
-    process = await asyncio.create_subprocess_exec(
-        "arp",
-        "-a",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    stdout, _ = await process.communicate()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "arp",
+            "-a",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await process.communicate()
+    except FileNotFoundError:
+        # Утилита отсутствует (не-Windows или урезанный PATH).
+        return []
     output = _decode_console_output(stdout)
 
     neighbors: set[str] = set()
@@ -632,13 +686,19 @@ async def discover_local_subnets() -> list[str]:
     (например, "192.168.1.0/24").
 
     Возвращает уникальный список CIDR-строк, отсортированный по адресу сети.
+    Если утилиты `ipconfig` нет в системе (`FileNotFoundError`),
+    возвращается пустой список.
     """
-    process = await asyncio.create_subprocess_exec(
-        "ipconfig",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    stdout, _ = await process.communicate()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "ipconfig",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await process.communicate()
+    except FileNotFoundError:
+        # Утилита отсутствует (не-Windows или урезанный PATH).
+        return []
     output = _decode_console_output(stdout)
 
     cidrs: set[str] = set()
@@ -713,14 +773,19 @@ async def _find_local_apipa_ip() -> str | None:
 
     Возвращает первый найденный APIPA-адрес или None, если такого интерфейса
     нет. Привязка широковещательного сокета к этому адресу гарантирует, что
-    пакет уйдёт в кабель, а не в Wi-Fi с интернетом.
+    пакет уйдёт в кабель, а не в Wi-Fi с интернетом. Если утилиты `ipconfig`
+    нет в системе (`FileNotFoundError`), возвращается `None`.
     """
-    process = await asyncio.create_subprocess_exec(
-        "ipconfig",
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.DEVNULL,
-    )
-    stdout, _ = await process.communicate()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "ipconfig",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        stdout, _ = await process.communicate()
+    except FileNotFoundError:
+        # Утилита отсутствует (не-Windows или урезанный PATH).
+        return None
     output = _decode_console_output(stdout)
 
     for header, lines in _split_adapter_blocks(output):

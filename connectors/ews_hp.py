@@ -1,13 +1,23 @@
 # connectors/ews_hp.py
-"""Асинхронные коннекторы к встроенному веб-серверу (EWS) принтеров HP."""
+"""Асинхронные коннекторы к встроенному веб-серверу (EWS) принтеров HP.
+
+XML-эндпоинты LEDM разбираются `defusedxml.ElementTree` (защита от
+XML-бомб и внешних сущностей, снятие предупреждений Bandit B314/B405),
+а ошибки разбора (`ET.ParseError`, `ValueError`, `KeyError`,
+`AttributeError`) поглощаются на уровне снимка: повреждённый XML одной
+прошивки не прерывает пакетный скан парка. `print()` и `input()` не
+используются.
+"""
+
+from __future__ import annotations
 
 import asyncio
 import html
 import re
-import xml.etree.ElementTree as ET
 from typing import Any
 
 import aiohttp
+import defusedxml.ElementTree as ET
 from aiohpprinter import HpPrinter, HpPrinterError
 
 from config.settings import EWS_TIMEOUT, NON_PRINTER_KEYWORDS, PRINTER_KEYWORDS
@@ -223,6 +233,12 @@ async def _fetch_xml(
     Возвращает корневой элемент либо `None`, если эндпоинт ответил
     не-200 статусом, недоступен по сети или вернул некорректный XML.
     Ошибка дополнительного запроса не должна ломать основной снимок.
+
+    Разбор выполняется `defusedxml.ElementTree` (защита от XML-бомб и
+    внешних сущностей, Bandit B314/B405). Кроме `ET.ParseError`
+    подавляются `ValueError` (базовый класс исключений `defusedxml`),
+    `KeyError` и `AttributeError`: повреждённый XML прошивки принтера
+    не должен прерывать пакетный скан парка.
     """
     try:
         async with session.get(url, ssl=False) as response:
@@ -234,7 +250,7 @@ async def _fetch_xml(
 
     try:
         return ET.fromstring(xml_bytes)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError, KeyError, AttributeError):
         return None
 
 
@@ -516,6 +532,11 @@ async def get_hp_snapshot(
     телеметрии принтера нет: такие адреса игнорируются при сканировании,
     при этом другие вендоры принтеров не блокируются (`PRINTER_KEYWORDS`).
 
+    Ошибки разбора XML (`ET.ParseError`, `ValueError`, `KeyError`,
+    `AttributeError` от `defusedxml` и извлечения полей) обрабатываются
+    так же, как ошибка HTTP: снимок не прерывает пакетный скан, а адрес
+    проверяется через Samsung SWS, закрытый EWS и порт 9100.
+
     Два особых случая не считаются оффлайн-состоянием, чтобы живой аппарат
     не накапливал `missed_scans` и не уходил в автоархив:
 
@@ -557,10 +578,19 @@ async def get_hp_snapshot(
             if raise_network_errors:
                 raise
             return {"error": "offline"}
-        except (HpPrinterError, aiohttp.ClientError):
+        except (
+            HpPrinterError,
+            aiohttp.ClientError,
+            ET.ParseError,
+            ValueError,
+            KeyError,
+            AttributeError,
+        ):
             # Ошибка разбора/HTTP: возможно, это Samsung SWS без LEDM либо
             # EWS, закрытый паролем (401/403). Обычные недоступные адреса
-            # по-прежнему считаются оффлайн.
+            # по-прежнему считаются оффлайн. Повреждённый XML (ParseError,
+            # ValueError/KeyError/AttributeError от defusedxml и разбора
+            # полей) не должен прерывать пакетный скан парка.
             sws_snapshot = await get_sws_snapshot(session, ip)
             if sws_snapshot is not None:
                 return sws_snapshot
@@ -1026,7 +1056,7 @@ async def get_event_log(ip: str) -> list[dict[str, Any]]:
 
     try:
         root = ET.fromstring(xml_bytes)
-    except ET.ParseError:
+    except (ET.ParseError, ValueError, KeyError, AttributeError):
         return await get_legacy_event_log(ip)
 
     events: list[dict[str, Any]] = []

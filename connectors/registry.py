@@ -133,6 +133,11 @@ _SAMPLE_FONT: Font = Font(italic=True, color="7F7F7F")
 _TCP_PROBE_PORT: int = 80
 _TCP_PROBE_TIMEOUT: float = 2.0
 
+# Начала статусов ONLINE-аппаратов, у которых журнал событий заведомо
+# недоступен: в глубоком сне EWS отключён, а закрытый паролем EWS отвечает
+# `401`/`403`. Запрос журнала для таких целей только тратит таймаут.
+_NO_EVENT_LOG_STATUSES: tuple[str, ...] = ("Deep Sleep", "EWS Locked")
+
 # Одновременность глубокого опроса подсети (1–254): низкая, чтобы полный
 # перебор одного офиса занимал ~12–15 секунд без всплесков нагрузки.
 DEEP_SCAN_CONCURRENCY: int = 5
@@ -866,44 +871,57 @@ async def _check_target(
     поэтому отсутствие маршрута (`NO_ROUTE`) отделяется от таймаута или отказа
     соединения (`OFFLINE`). Ошибки уровня HTTP/разбора, возвращённые
     снимком как `{"error": "offline"}`, трактуются как `OFFLINE`.
+
+    Всё тело обёрнуто в защитный `try`: любое непредвиденное исключение
+    одной цели превращается в `OFFLINE`-результат с текстом причины,
+    поэтому `asyncio.gather` в `check_targets_batch` не прерывается и
+    остальные адреса офиса опрашиваются до конца. `asyncio.CancelledError`
+    пробрасывается дальше без изменений — отмена сканирования работает
+    как раньше.
     """
-    async with semaphore:
-        probe_result = await _probe_tcp_route(target)
-        if probe_result is not None:
-            return probe_result
+    try:
+        async with semaphore:
+            probe_result = await _probe_tcp_route(target)
+            if probe_result is not None:
+                return probe_result
 
-        try:
-            snapshot = await get_hp_snapshot(
-                target.ip, raise_network_errors=True
-            )
-        except TimeoutError as exc:
-            return _offline_result(target, exc, "OFFLINE")
-        except OSError as exc:
-            status: Literal["OFFLINE", "NO_ROUTE"] = (
-                "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
-            )
-            return _offline_result(target, exc, status)
-        except aiohttp.ClientError as exc:
-            status = "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
-            return _offline_result(target, exc, status)
-        except HpPrinterError as exc:
-            status = "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
-            return _offline_result(target, exc, status)
+            try:
+                snapshot = await get_hp_snapshot(
+                    target.ip, raise_network_errors=True
+                )
+            except TimeoutError as exc:
+                return _offline_result(target, exc, "OFFLINE")
+            except OSError as exc:
+                status: Literal["OFFLINE", "NO_ROUTE"] = (
+                    "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
+                )
+                return _offline_result(target, exc, status)
+            except aiohttp.ClientError as exc:
+                status = "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
+                return _offline_result(target, exc, status)
+            except HpPrinterError as exc:
+                status = "NO_ROUTE" if _is_no_route_error(exc) else "OFFLINE"
+                return _offline_result(target, exc, status)
 
-    if snapshot.get("error") == "offline":
+        if snapshot.get("error") == "offline":
+            return PrinterScanResult(
+                target=target,
+                status="OFFLINE",
+                data=None,
+                error_detail="offline",
+            )
+
         return PrinterScanResult(
             target=target,
-            status="OFFLINE",
-            data=None,
-            error_detail="offline",
+            status="ONLINE",
+            data=snapshot,
+            error_detail=None,
         )
-
-    return PrinterScanResult(
-        target=target,
-        status="ONLINE",
-        data=snapshot,
-        error_detail=None,
-    )
+    except asyncio.CancelledError:
+        # Отмена сканирования не должна маскироваться под OFFLINE.
+        raise
+    except Exception as exc:  # noqa: BLE001 - одна цель не должна ронять пакет
+        return _offline_result(target, exc, "OFFLINE")
 
 
 async def _attach_events(
@@ -915,12 +933,23 @@ async def _attach_events(
     Дополнить результат опроса журналом событий и списком новых ошибок.
 
     Журнал запрашивается только для ONLINE-целей: для остальных статусов
-    результат возвращается без изменений. При `check_db_delta` из истории
-    `storage/db.py` берётся последний сохранённый снимок (по серийному
-    номеру, затем по IP) и сравнивается с текущим журналом; коды событий,
-    которых не было ранее, попадают в `new_errors`.
+    результат возвращается без изменений. Аппараты в глубоком сне
+    (`Deep Sleep (TCP 9100)`) и с закрытым паролем EWS
+    (`EWS Locked (401/403)`) журнал не отдают, поэтому для них запрос
+    пропускается — иначе каждая такая цель ждала бы полный таймаут EWS.
+    При `check_db_delta` из истории `storage/db.py` берётся последний
+    сохранённый снимок (по серийному номеру, затем по IP) и сравнивается
+    с текущим журналом; коды событий, которых не было ранее, попадают в
+    `new_errors`.
     """
     if result.status != "ONLINE":
+        return result
+
+    snapshot = result.data or {}
+    status = str(snapshot.get("status") or "")
+    if status.startswith(_NO_EVENT_LOG_STATUSES):
+        # Журнал у спящего аппарата и закрытого EWS недоступен: не тратим
+        # таймаут запроса и оставляем `events` / `new_errors` пустыми.
         return result
 
     async with semaphore:
@@ -928,7 +957,6 @@ async def _attach_events(
     result.events = events
 
     if check_db_delta:
-        snapshot = result.data or {}
         device_info = snapshot.get("device_info") or {}
         serial_number = (
             device_info.get("serial_number")

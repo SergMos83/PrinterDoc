@@ -17,6 +17,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 import threading
 from collections.abc import Callable
@@ -77,6 +78,10 @@ _BLACK_CONSUMABLE_KEYS: tuple[str, ...] = ("black", "k", "blk")
 
 # Шаг прерываемой паузы между офисами, секунды.
 _PAUSE_STEP_SECONDS: float = 0.25
+
+# Журнал модуля: сбой одного офиса фиксируется здесь и не прерывает
+# тихий сбор остальных филиалов парка.
+_LOGGER: logging.Logger = logging.getLogger(__name__)
 
 
 def _text(value: Any) -> str:
@@ -319,6 +324,12 @@ async def collect_fleet_gently(
     каждого офиса с аргументами `(обработано, всего, код_офиса)`. Если
     `cancel_event` установлен, сбор останавливается после текущего офиса
     и возвращает уже собранные результаты.
+
+    Опрос офиса, сохранение в SQLite и вызов `progress_callback` обёрнуты
+    в защитный `try`: сбой одной локации (недоступный файл базы, ошибка
+    парсера, исключение колбэка) журналируется и не прерывает сбор
+    остальных филиалов парка. `asyncio.CancelledError` пробрасывается
+    дальше, поэтому отмена задачи работает как раньше.
     """
     if concurrency < 1:
         raise ValueError("Одновременность опроса должна быть не меньше 1")
@@ -340,31 +351,50 @@ async def collect_fleet_gently(
         if cancel_event is not None and cancel_event.is_set():
             break
 
-        targets = expand_office_targets(
-            office,
-            start_octet=settings.start_octet,
-            count=settings.scan_count,
-        )
-        office_results = await check_targets_batch(
-            targets,
-            concurrency=concurrency,
-            include_events=True,
-            check_db_delta=False,
-        )
-        events_by_ip = {
-            result.target.ip: result.events
-            for result in office_results
-            if result.status == "ONLINE" and result.events
-        }
-        await asyncio.to_thread(
-            save_scan_results,
-            office_results,
-            events_by_ip,
-            db_path,
-        )
-        results.extend(office_results)
-        if progress_callback is not None:
-            progress_callback(index, total, office.code)
+        try:
+            targets = expand_office_targets(
+                office,
+                start_octet=settings.start_octet,
+                count=settings.scan_count,
+            )
+            office_results = await check_targets_batch(
+                targets,
+                concurrency=concurrency,
+                include_events=True,
+                check_db_delta=False,
+            )
+            events_by_ip = {
+                result.target.ip: result.events
+                for result in office_results
+                if result.status == "ONLINE" and result.events
+            }
+            await asyncio.to_thread(
+                save_scan_results,
+                office_results,
+                events_by_ip,
+                db_path,
+            )
+            results.extend(office_results)
+        except Exception as exc:  # noqa: BLE001 - один офис не должен ронять сбор
+            # Сбой локации (сеть, база, парсер) фиксируется в журнале, а
+            # сбор продолжается со следующего филиала парка.
+            _LOGGER.warning(
+                "Офис %s пропущен: %s: %s",
+                office.code,
+                type(exc).__name__,
+                exc,
+            )
+
+        try:
+            if progress_callback is not None:
+                progress_callback(index, total, office.code)
+        except Exception as exc:  # noqa: BLE001 - колбэк не должен ронять сбор
+            _LOGGER.warning(
+                "Ошибка отчёта о прогрессе офиса %s: %s: %s",
+                office.code,
+                type(exc).__name__,
+                exc,
+            )
 
         if index < total:
             await _pause_between_offices(

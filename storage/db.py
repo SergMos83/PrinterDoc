@@ -18,6 +18,14 @@ MAC-адрес → IP (`sn:` / `mac:` / `ip:`). Если аппарат рань
 переключается с `WAL` на `DELETE`, а таймаут блокировки повышается до
 15 секунд — база остаётся работоспособной в общей папке SMB.
 
+Схема версионируется через `PRAGMA user_version` (`_SCHEMA_VERSION`):
+миграции и перенос старой схемы выполняются один раз, а при совпадении
+версии `_ensure_schema` сразу возвращает управление. Дописывание колонок
+через `ALTER TABLE ... ADD COLUMN` терпимо к ошибке «duplicate column»,
+если миграцию одновременно запустили два рабочих места, а откат и
+закрытие соединения в `_session` защищены от `sqlite3.Error`: недоступный
+сетевой файл не превращает исходную ошибку операции в ошибку очистки.
+
 Признак `devices.is_supported` вычисляется функцией
 `evaluate_model_support`: он помечает модели, для которых парсер EWS
 получил неполную телеметрию, чтобы их можно было отфильтровать в окне
@@ -180,6 +188,11 @@ _NO_OFFICE_CODE: str = "БЕЗ ОФИСА"
 
 # Подпись филиала, у которого не обнаружено проблем.
 _TRAFFIC_OK_TEXT: str = "Проблем не выявлено"
+
+# Версия схемы базы в `PRAGMA user_version`. Повышается при каждом
+# изменении набора колонок: при совпадении версии `_ensure_schema`
+# возвращается сразу, без повторного создания таблиц и миграций.
+_SCHEMA_VERSION: int = 1
 
 # SQL создания таблиц и индексов (выполняется при каждом открытии базы).
 _SCHEMA_SQL: tuple[str, ...] = (
@@ -520,7 +533,10 @@ def _session(db_path: Path) -> Iterator[sqlite3.Connection]:
 
     Схема создаётся (и при необходимости мигрируется со старой версии)
     перед выполнением операции. Изменения фиксируются при успешном
-    завершении блока, при любой ошибке выполняется откат.
+    завершении блока, при любой ошибке выполняется откат. Откат и
+    закрытие соединения обёрнуты в `try/except sqlite3.Error`: на сетевом
+    файле (SMB/UNC) соединение может быть уже разорвано, и ошибка очистки
+    не должна подменять исходное исключение операции.
     """
     connection = _connect(db_path)
     try:
@@ -528,16 +544,46 @@ def _session(db_path: Path) -> Iterator[sqlite3.Connection]:
         yield connection
         connection.commit()
     except Exception:
-        connection.rollback()
+        try:
+            connection.rollback()
+        except sqlite3.Error:
+            pass
         raise
     finally:
-        connection.close()
+        try:
+            connection.close()
+        except sqlite3.Error:
+            pass
 
 
 def _table_columns(connection: sqlite3.Connection, table: str) -> set[str]:
     """Вернуть имена колонок таблицы (пустое множество, если её нет)."""
     rows = connection.execute(f"PRAGMA table_info({table})").fetchall()
     return {str(row["name"]) for row in rows}
+
+
+def _add_device_column(
+    connection: sqlite3.Connection,
+    definition: str,
+) -> None:
+    """Дописать колонку в таблицу `devices`, игнорируя её дубликат.
+
+    `definition` — описание колонки без `ALTER TABLE` (например,
+    `notes TEXT NOT NULL DEFAULT ''`). Если колонка уже существует
+    (миграцию одновременно выполнило второе рабочее место на общем
+    SMB-файле либо версия схемы ещё не повышена), SQLite отвечает ошибкой
+    «duplicate column name» — она подавляется. Остальные
+    `sqlite3.OperationalError` (битый файл, нет прав, блокировка)
+    пробрасываются вызывающему коду.
+    """
+    try:
+        connection.execute(
+            f"ALTER TABLE devices ADD COLUMN {definition}"
+        )
+    except sqlite3.OperationalError as exc:
+        if "duplicate column" in str(exc).lower():
+            return
+        raise
 
 
 def _migrate_devices_columns(connection: sqlite3.Connection) -> None:
@@ -554,39 +600,31 @@ def _migrate_devices_columns(connection: sqlite3.Connection) -> None:
     `ARCHIVE_MISSED_THRESHOLD` пропущенных сканирований (по умолчанию `0`),
     `fuser_reset_pages` — пробег на момент последнего ТО печки,
     `fuser_limit` — индивидуальный ресурс печки аппарата (страниц).
+
+    Дубликаты колонок не считаются ошибкой (`_add_device_column`): на
+    общем SMB-файле два рабочих места могут выполнить миграцию
+    одновременно.
     """
-    columns = _table_columns(connection, "devices")
-    if not columns:
+    if not _table_columns(connection, "devices"):
         return
-    if "last_new_events" not in columns:
-        connection.execute(
-            "ALTER TABLE devices ADD COLUMN "
-            "last_new_events INTEGER NOT NULL DEFAULT 0"
-        )
-    if "is_supported" not in columns:
-        connection.execute(
-            "ALTER TABLE devices ADD COLUMN "
-            "is_supported INTEGER NOT NULL DEFAULT 1"
-        )
-    if "notes" not in columns:
-        connection.execute(
-            "ALTER TABLE devices ADD COLUMN notes TEXT NOT NULL DEFAULT ''"
-        )
-    if "is_archived" not in columns:
-        connection.execute(
-            "ALTER TABLE devices ADD COLUMN "
-            "is_archived INTEGER NOT NULL DEFAULT 0"
-        )
-    if "fuser_reset_pages" not in columns:
-        connection.execute(
-            "ALTER TABLE devices ADD COLUMN "
-            "fuser_reset_pages INTEGER NOT NULL DEFAULT 0"
-        )
-    if "fuser_limit" not in columns:
-        connection.execute(
-            "ALTER TABLE devices ADD COLUMN "
-            "fuser_limit INTEGER NOT NULL DEFAULT 0"
-        )
+    _add_device_column(
+        connection, "last_new_events INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_device_column(
+        connection, "is_supported INTEGER NOT NULL DEFAULT 1"
+    )
+    _add_device_column(
+        connection, "notes TEXT NOT NULL DEFAULT ''"
+    )
+    _add_device_column(
+        connection, "is_archived INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_device_column(
+        connection, "fuser_reset_pages INTEGER NOT NULL DEFAULT 0"
+    )
+    _add_device_column(
+        connection, "fuser_limit INTEGER NOT NULL DEFAULT 0"
+    )
 
 
 def _rename_legacy_snapshots(connection: sqlite3.Connection) -> None:
@@ -606,12 +644,27 @@ def _rename_legacy_snapshots(connection: sqlite3.Connection) -> None:
 
 
 def _ensure_schema(connection: sqlite3.Connection) -> None:
-    """Создать таблицы и индексы, при необходимости перенести старую схему."""
+    """Создать таблицы и индексы, при необходимости перенести старую схему.
+
+    Быстрый путь: если `PRAGMA user_version` уже равен `_SCHEMA_VERSION`,
+    функция сразу возвращает управление — повторное выполнение
+    `CREATE TABLE IF NOT EXISTS`, проверка колонок и перенос старой схемы
+    при каждом открытии базы (в том числе в общей папке SMB) не нужны.
+    При несовпадении версии выполняется полная инициализация, после чего
+    версия схемы записывается в заголовок файла базы.
+    """
+    version = int(
+        connection.execute("PRAGMA user_version").fetchone()[0] or 0
+    )
+    if version == _SCHEMA_VERSION:
+        return
+
     _rename_legacy_snapshots(connection)
     for statement in _SCHEMA_SQL:
         connection.execute(statement)
     _migrate_devices_columns(connection)
     _import_legacy_snapshots(connection)
+    connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
 def _events_from_json(raw: Any) -> list[dict[str, Any]]:
@@ -1536,6 +1589,13 @@ def get_period_analytics(
     `period_days`) — они выводятся в колонках «Нагрузка / Ротация» окна
     «История и Дельта».
 
+    Дельта пробега не бывает отрицательной: при сбросе счётчиков аппарата
+    (замена платы, сброс прошивки) она обнуляется через
+    `max(0, end_pages - start_pages)`. Если `devices.last_page_count` пуст
+    или равен нулю, общий пробег для метрик нагрузки и ресурса печки
+    берётся как максимум `event_page_count` из `device_events` — так же,
+    как в `list_devices`.
+
     Возвращает словарь с ключами `devices` (полная статистика по каждому
     аппарату), `top_usage` (до пяти аппаратов с наибольшим приростом
     страниц) и `top_errors` (до пяти аппаратов с наибольшим числом
@@ -1556,6 +1616,7 @@ def get_period_analytics(
         event_lower = None if previous_only else lower
         event_upper = None if previous_only else upper
         events = _load_period_events(connection, event_lower, event_upper)
+        _event_keys, event_pages = _event_summary(connection)
         device_rows = connection.execute(
             "SELECT device_key, serial_number, model, last_office_code, "
             "last_ip, last_page_count, fuser_reset_pages, fuser_limit "
@@ -1583,11 +1644,22 @@ def get_period_analytics(
                 else (0 if start_pages is not None else None)
             )
         elif start_pages is not None and end_pages is not None:
-            page_delta = end_pages - start_pages
+            # Счётчики аппарата могли сброситься (замена платы, сброс
+            # прошивки): отрицательный прирост не показывается, дельта
+            # обнуляется и в метрику плотности ошибок не попадает.
+            page_delta = max(0, end_pages - start_pages)
         else:
             page_delta = None
 
         meta = devices_meta.get(device_key) or {}
+        # Резерв общего пробега (как в `list_devices`): при пустом или
+        # нулевом `last_page_count` берётся максимум `event_page_count` из
+        # журнала `device_events`, иначе нагрузка и ресурс печки считались
+        # бы от нуля.
+        if not _int_or_none(meta.get("last_page_count")):
+            fallback_pages = event_pages.get(device_key)
+            if fallback_pages is not None:
+                meta["last_page_count"] = fallback_pages
         office_code = _text_or_none(meta.get("last_office_code"))
         if office_code is None:
             office_code = _text_or_none(end_row["office_code"])

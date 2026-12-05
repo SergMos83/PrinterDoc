@@ -421,9 +421,13 @@ def _toner_level(lines: Sequence[str]) -> int | None:
     """
     Найти уровень тонера в процентах.
 
-    Приоритет у процентов в блоке картриджа/тонера (подпись в пределах трёх
-    строк выше значения). Если таких процентов нет, значение берётся после
-    подписи `Приблизительный уровень` / `Approximate Level` на странице
+    Приоритет у процентов в блоке картриджа/тонера: подпись
+    (`Черный картридж`, `Toner`, `Расходные материалы`, ...) должна стоять
+    в пределах трёх строк выше или ниже значения. Проценты без такой
+    подписи уровнем тонера не считаются — иначе за тонер принимались бы
+    проценты заполнения лотка или масштабирования. Если подписанных
+    процентов нет, значение берётся после подписи
+    `Приблизительный уровень` / `Approximate Level` на странице
     `supply_status.htm`. Без подписей картриджа/тонера на странице уровень
     не определяется. Значения больше 100% игнорируются.
     """
@@ -433,20 +437,17 @@ def _toner_level(lines: Sequence[str]) -> int | None:
     ):
         return None
 
-    fallback: int | None = None
     for index, line in enumerate(lines):
+        # Подпись картриджа/тонера ищется в окне ±3 строк: значение может
+        # стоять как под подписью (строка ниже), так и над ней.
+        window = lines[max(0, index - 3): index + 4]
+        if not any(_TONER_CONTEXT_RE.search(item) for item in window):
+            continue
         for raw in _PERCENT_RE.findall(line):
             level = int(raw)
             if level > 100:
                 continue
-            window = lines[max(0, index - 3): index + 1]
-            if any(_TONER_CONTEXT_RE.search(item) for item in window):
-                return level
-            if fallback is None:
-                fallback = level
-
-    if fallback is not None:
-        return fallback
+            return level
 
     if labelled is None:
         return None
@@ -852,11 +853,17 @@ async def get_legacy_event_log(ip: str) -> list[dict[str, Any]]:
 
     Если страница недоступна, ответила не-200 статусом или таблица не
     распознана — возвращает пустой список [].
+
+    Сессия создаётся с `aiohttp.TCPConnector(ssl=False)`: часть прошивок
+    отвечает только по HTTPS с самоподписанным сертификатом, и проверка
+    сертификата не должна блокировать чтение журнала.
     """
     url = f"http://{ip}/SSI/info_eventlog.htm"
     timeout = aiohttp.ClientTimeout(total=EWS_TIMEOUT)
 
-    async with aiohttp.ClientSession(timeout=timeout) as session:
+    async with aiohttp.ClientSession(
+        timeout=timeout, connector=aiohttp.TCPConnector(ssl=False)
+    ) as session:
         page = await _fetch_page(session, url)
 
     if not page:
