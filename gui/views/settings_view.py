@@ -16,9 +16,11 @@
 * кнопка импорта `offices.csv` (копирует выбранный файл в каталог
   данных и перечитывает реестр офисов);
 * блок **«База Service Manuals»** — количество проиндексированных PDF и
-  страниц (`storage.manuals_db.get_manuals_stats`), путь к папке
-  `manuals/` рядом с `.exe`, файл индекса SQLite FTS5 и кнопки
-  «Проиндексировать папку manuals/» / «Открыть папку manuals/».
+  страниц (`storage.manuals_db.get_manuals_stats`), редактируемые пути к
+  папке PDF-мануалов и файлу индекса SQLite FTS5 с кнопками «Обзор...»
+  (оба пути можно указать на общую сетевую папку, чтобы библиотека и
+  готовый индекс были доступны всем рабочим местам) и кнопки
+  «Проиндексировать папку мануалов» / «Открыть папку мануалов».
   Индексация PDF идёт в фоновом потоке (`asyncio.to_thread` через
   `app.run_coroutine`), поэтому интерфейс не замирает: прогресс каждого
   файла показывается полосой и подписью, а результат — счётчиками.
@@ -37,12 +39,7 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
-from config.settings import (
-    APP_NAME,
-    APP_VERSION,
-    MANUALS_DB_PATH,
-    MANUALS_DIR,
-)
+from config.settings import APP_NAME, APP_VERSION
 from config.user_settings import (
     THEME_DARK,
     THEME_LABELS,
@@ -67,7 +64,7 @@ _ENTRY_HEIGHT: int = 32
 _INDEX_POLL_MS: int = 150
 
 # Подпись кнопки запуска индексации (меняется на время работы).
-_INDEX_BUTTON_TEXT: str = "Проиндексировать папку manuals/"
+_INDEX_BUTTON_TEXT: str = "Проиндексировать папку мануалов"
 
 
 def _format_count(value: Any) -> str:
@@ -263,10 +260,11 @@ class SettingsView(ctk.CTkFrame):
         """Создать блок «База Service Manuals»: статистика и индексация.
 
         Карточка показывает размеры локального FTS5-индекса
-        (`get_manuals_stats`), папку `manuals/` рядом с `.exe`, файл
-        индекса в `data/` и запускает постраничное индексирование PDF в
-        фоновом потоке. Прогресс каждого файла обновляется опросом
-        `after`, поэтому главный поток Tk не блокируется чтением PDF.
+        (`get_manuals_stats`), редактируемые пути к папке PDF-мануалов и
+        файлу индекса (оба можно указать на сетевой папке) и запускает
+        постраничное индексирование PDF в фоновом потоке. Прогресс
+        каждого файла обновляется опросом `after`, поэтому главный поток
+        Tk не блокируется чтением PDF.
         """
         card = self._card(2, "База Service Manuals")
 
@@ -294,10 +292,18 @@ class SettingsView(ctk.CTkFrame):
             pady=3,
         )
 
-        for row, (title, value) in enumerate(
+        for row, (title, key, browse) in enumerate(
             (
-                ("Папка мануалов (рядом с .exe):", str(MANUALS_DIR)),
-                ("Файл индекса (SQLite FTS5):", str(MANUALS_DB_PATH)),
+                (
+                    "Папка мануалов (PDF):",
+                    "manuals_dir",
+                    self._browse_manuals_dir,
+                ),
+                (
+                    "Файл индекса (SQLite FTS5):",
+                    "manuals_db_path",
+                    self._browse_manuals_db,
+                ),
             ),
             start=2,
         ):
@@ -309,26 +315,49 @@ class SettingsView(ctk.CTkFrame):
                 font=("Segoe UI", 11),
                 text_color=theme.TEXT_MUTED,
             ).grid(row=row, column=0, sticky="w", padx=(14, 8), pady=3)
-            entry = ctk.CTkEntry(
+            variable = StringVar(master=self)
+            self._vars[key] = variable
+            ctk.CTkEntry(
                 card,
+                textvariable=variable,
                 height=_ENTRY_HEIGHT,
                 fg_color=theme.BACKGROUND,
                 border_color=theme.BORDER,
-            )
-            entry.grid(
-                row=row,
-                column=1,
-                columnspan=2,
-                sticky="ew",
-                padx=(0, 14),
-                pady=3,
-            )
-            entry.insert(0, value)
-            entry.configure(state="readonly")
+            ).grid(row=row, column=1, sticky="ew", pady=3)
+            ctk.CTkButton(
+                card,
+                text="Обзор...",
+                width=110,
+                height=_ENTRY_HEIGHT,
+                fg_color=theme.SURFACE_ALT,
+                hover_color=theme.BORDER,
+                text_color=theme.TEXT_PRIMARY,
+                command=browse,
+            ).grid(row=row, column=2, sticky="e", padx=(6, 14), pady=3)
+
+        ctk.CTkLabel(
+            card,
+            text=(
+                "Оба пути можно указать на общую сетевую папку: библиотека "
+                "PDF и готовый индекс будут доступны всем рабочим местам."
+            ),
+            anchor="w",
+            justify="left",
+            font=("Segoe UI", 10),
+            text_color=theme.TEXT_MUTED,
+            wraplength=680,
+        ).grid(
+            row=4,
+            column=0,
+            columnspan=3,
+            sticky="w",
+            padx=14,
+            pady=(4, 0),
+        )
 
         actions = ctk.CTkFrame(card, fg_color="transparent")
         actions.grid(
-            row=4,
+            row=5,
             column=0,
             columnspan=3,
             sticky="w",
@@ -348,7 +377,7 @@ class SettingsView(ctk.CTkFrame):
         self._index_button.pack(side="left")
         ctk.CTkButton(
             actions,
-            text="Открыть папку manuals/",
+            text="Открыть папку мануалов",
             width=230,
             height=_ENTRY_HEIGHT,
             fg_color=theme.SURFACE_ALT,
@@ -364,7 +393,7 @@ class SettingsView(ctk.CTkFrame):
             progress_color=theme.ACCENT,
         )
         self._index_progress_bar.grid(
-            row=5,
+            row=6,
             column=0,
             columnspan=3,
             sticky="ew",
@@ -383,7 +412,7 @@ class SettingsView(ctk.CTkFrame):
             wraplength=820,
         )
         self._manuals_status.grid(
-            row=6,
+            row=7,
             column=0,
             columnspan=3,
             sticky="w",
@@ -478,10 +507,80 @@ class SettingsView(ctk.CTkFrame):
         self._vars["db_path"].set(settings.db_path)
         self._vars["reports_dir"].set(settings.reports_dir)
         self._vars["offices_file"].set(settings.offices_file)
+        self._vars["manuals_dir"].set(settings.manuals_dir)
+        self._vars["manuals_db_path"].set(settings.manuals_db_path)
         self._vars["gentle_delay_min"].set(f"{settings.gentle_delay_min:g}")
         self._vars["gentle_delay_max"].set(f"{settings.gentle_delay_max:g}")
         self._vars["scan_timeout"].set(f"{settings.scan_timeout:g}")
         self._theme_switch.set(THEME_LABELS.get(settings.theme, _THEME_VALUES[1]))
+
+    def _var_text(self, key: str) -> str:
+        """Вернуть обрезанный текст поля настроек либо пустую строку."""
+        variable = self._vars.get(key)
+        return variable.get().strip() if variable is not None else ""
+
+    def _manuals_paths(self) -> tuple[Path, Path]:
+        """Вернуть папку мануалов и файл индекса из полей карточки.
+
+        Поля отражают и ещё не сохранённые правки, поэтому индексация,
+        счётчики и открытие папки работают с актуальными значениями, а
+        пустое поле заменяется последней сохранённой настройкой.
+        """
+        manuals_dir = (
+            self._var_text("manuals_dir") or self._settings.manuals_dir
+        )
+        db_path = (
+            self._var_text("manuals_db_path") or self._settings.manuals_db_path
+        )
+        return Path(manuals_dir), Path(db_path)
+
+    def _browse_manuals_dir(self) -> None:
+        """Выбрать папку PDF-мануалов (в том числе на сетевом диске)."""
+        current = Path(
+            self._var_text("manuals_dir") or self._settings.manuals_dir
+        )
+        chosen = filedialog.askdirectory(
+            parent=self,
+            title="Папка сервис-мануалов (PDF)",
+            initialdir=str(current),
+        )
+        if chosen:
+            self._vars["manuals_dir"].set(chosen)
+
+    def _browse_manuals_db(self) -> None:
+        """Выбрать файл индекса мануалов: готовый на сетевой папке или новый.
+
+        Используется `asksaveasfilename` с отключённым подтверждением
+        перезаписи (`confirmoverwrite=False`): можно как указать уже
+        собранный индекс на общем диске, так и задать путь к файлу,
+        который создастся при индексации. Диалог `askopenfilename`
+        применяется, когда файл индекса уже существует, — он привычно
+        показывает только файлы `.db`.
+        """
+        current = Path(
+            self._var_text("manuals_db_path") or self._settings.manuals_db_path
+        )
+        filetypes = (("SQLite FTS5", "*.db"), ("Все файлы", "*.*"))
+        if current.is_file():
+            chosen = filedialog.askopenfilename(
+                parent=self,
+                title="Файл индекса мануалов (SQLite FTS5)",
+                initialdir=str(current.parent),
+                initialfile=current.name,
+                filetypes=filetypes,
+            )
+        else:
+            chosen = filedialog.asksaveasfilename(
+                parent=self,
+                title="Файл индекса мануалов (SQLite FTS5)",
+                initialdir=str(current.parent),
+                initialfile=current.name,
+                defaultextension=".db",
+                confirmoverwrite=False,
+                filetypes=filetypes,
+            )
+        if chosen:
+            self._vars["manuals_db_path"].set(chosen)
 
     def refresh(self) -> None:
         """Перечитать настройки с диска и обновить поля страницы."""
@@ -491,14 +590,15 @@ class SettingsView(ctk.CTkFrame):
 
     def _refresh_manuals_stats(self) -> None:
         """Обновить счётчики проиндексированных PDF, страниц и моделей."""
-        if not MANUALS_DB_PATH.exists():
+        _manuals_dir, db_path = self._manuals_paths()
+        if not db_path.exists():
             self._manuals_stats_label.configure(
                 text="Индекс ещё не создан — запустите индексацию",
                 text_color=theme.TEXT_MUTED,
             )
             return
         try:
-            stats = get_manuals_stats()
+            stats = get_manuals_stats(db_path)
         except (OSError, sqlite3.Error, ValueError) as exc:
             self._manuals_stats_label.configure(
                 text=f"Индекс недоступен: {exc}",
@@ -516,22 +616,27 @@ class SettingsView(ctk.CTkFrame):
         )
 
     def _start_indexing(self) -> None:
-        """Запустить индексацию папки `manuals/` в фоновом потоке.
+        """Запустить индексацию папки мануалов в фоновом потоке.
 
         Чтение PDF выполняется `storage.manuals_db.index_manuals_dir` в
         потоке `asyncio.to_thread` через цикл событий приложения
         (`run_coroutine`), поэтому главный поток Tk остаётся отзывчивым.
-        Прогресс файлов забирается опросом `_poll_index_progress`, а итог
-        (`_on_index_done`) обновляет счётчики индекса и журнал событий.
+        Пути берутся из полей карточки: папка PDF-мануалов и файл индекса
+        могут лежать на общем сетевом диске. Прогресс файлов забирается
+        опросом `_poll_index_progress`, а итог (`_on_index_done`)
+        обновляет счётчики индекса и журнал событий.
         """
         if self._indexing:
             self._set_manuals_status("Индексация уже выполняется", error=True)
             return
+        manuals_dir, db_path = self._manuals_paths()
         try:
-            MANUALS_DIR.mkdir(parents=True, exist_ok=True)
+            manuals_dir.mkdir(parents=True, exist_ok=True)
+            db_path.parent.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self._set_manuals_status(
-                f"Не удалось создать папку {MANUALS_DIR}: {exc}", error=True
+                f"Не удалось создать папку мануалов или индекс: {exc}",
+                error=True,
             )
             return
 
@@ -539,17 +644,21 @@ class SettingsView(ctk.CTkFrame):
         self._index_progress = None
         self._index_button.configure(state="disabled", text="Индексация...")
         self._index_progress_bar.set(0)
-        self._set_manuals_status(f"Индексация PDF из {MANUALS_DIR}...")
+        self._set_manuals_status(f"Индексация PDF из {manuals_dir}...")
         self.after(_INDEX_POLL_MS, self._poll_index_progress)
-        self._app.run_coroutine(self._index_task(), self._on_index_done)
+        self._app.run_coroutine(
+            self._index_task(manuals_dir, db_path), self._on_index_done
+        )
 
-    async def _index_task(self) -> tuple[dict[str, int] | None, str | None]:
+    async def _index_task(
+        self, manuals_dir: Path, db_path: Path
+    ) -> tuple[dict[str, int] | None, str | None]:
         """Проиндексировать PDF в отдельном потоке и вернуть счётчики."""
         try:
             stats = await asyncio.to_thread(
                 index_manuals_dir,
-                MANUALS_DIR,
-                MANUALS_DB_PATH,
+                manuals_dir,
+                db_path,
                 self._on_index_progress,
             )
         except (OSError, sqlite3.Error, ValueError) as exc:
@@ -614,12 +723,17 @@ class SettingsView(ctk.CTkFrame):
         self._app.log_line(f"Индексация мануалов: {summary}")
 
     def _open_manuals_dir(self) -> None:
-        """Открыть папку `manuals/` рядом с `.exe` в проводнике Windows."""
+        """Открыть папку PDF-мануалов в проводнике Windows.
+
+        Открывается путь из поля карточки, поэтому работает и для папки
+        рядом с `.exe`, и для общей сетевой папки.
+        """
+        manuals_dir, _db_path = self._manuals_paths()
         try:
-            MANUALS_DIR.mkdir(parents=True, exist_ok=True)
+            manuals_dir.mkdir(parents=True, exist_ok=True)
         except OSError as exc:
             self._set_manuals_status(
-                f"Не удалось создать папку {MANUALS_DIR}: {exc}", error=True
+                f"Не удалось создать папку {manuals_dir}: {exc}", error=True
             )
             return
 
@@ -630,13 +744,13 @@ class SettingsView(ctk.CTkFrame):
             )
             return
         try:
-            opener(str(MANUALS_DIR))
+            opener(str(manuals_dir))
         except OSError as exc:
             self._set_manuals_status(
                 f"Не удалось открыть папку: {exc}", error=True
             )
             return
-        self._set_manuals_status(f"Открыта папка: {MANUALS_DIR}")
+        self._set_manuals_status(f"Открыта папка: {manuals_dir}")
 
     def _set_manuals_status(self, text: str, error: bool = False) -> None:
         """Показать состояние индексации мануалов под кнопками карточки."""
@@ -650,9 +764,11 @@ class SettingsView(ctk.CTkFrame):
     def _collect(self) -> UserSettings:
         """Прочитать поля страницы и вернуть проверенные настройки.
 
-        Проверяется неотрицательность паузы, порядок «минимум ≤ максимум»
-        и положительный таймаут проверки адреса. При нарушении
-        выбрасывается `ValueError` с русским текстом для `messagebox`.
+        Проверяется неотрицательность паузы, порядок «минимум ≤ максимум»,
+        положительный таймаут проверки адреса и то, что путь папки
+        мануалов указывает на каталог, а путь индекса — на файл. При
+        нарушении выбрасывается `ValueError` с русским текстом для
+        `messagebox`.
         """
         delay_min = _parse_float(
             self._vars["gentle_delay_min"].get(), "Пауза, минимум"
@@ -673,8 +789,23 @@ class SettingsView(ctk.CTkFrame):
         if scan_timeout <= 0:
             raise ValueError("Таймаут проверки адреса должен быть больше нуля")
 
+        manuals_dir = (
+            self._var_text("manuals_dir") or self._settings.manuals_dir
+        )
+        manuals_db_path = (
+            self._var_text("manuals_db_path") or self._settings.manuals_db_path
+        )
+        # Сетевой путь может быть недоступен — проверяются только те пути,
+        # которые существуют локально: папка не должна быть файлом и наоборот.
+        if Path(manuals_dir).is_file():
+            raise ValueError("Путь папки мануалов указывает на файл")
+        if Path(manuals_db_path).is_dir():
+            raise ValueError("Путь индекса мануалов указывает на папку")
+
         return replace(
             self._settings,
+            manuals_dir=manuals_dir,
+            manuals_db_path=manuals_db_path,
             gentle_delay_min=delay_min,
             gentle_delay_max=delay_max,
             scan_timeout=scan_timeout,
@@ -729,6 +860,7 @@ class SettingsView(ctk.CTkFrame):
 
         self._settings = settings
         self._fill(settings)
+        self._refresh_manuals_stats()
         self._set_status(f"Настройки сохранены: {USER_SETTINGS_PATH}")
         self._app.on_settings_saved(settings)
 

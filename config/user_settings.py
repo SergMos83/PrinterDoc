@@ -1,7 +1,8 @@
 # config/user_settings.py
 """Пользовательские настройки PrintDoctor в файле `data/user_settings.json`.
 
-Модуль хранит пути к базе принтеров, каталогу отчётов и реестру офисов,
+Модуль хранит пути к базе принтеров, каталогу отчётов, реестру офисов,
+папке PDF-сервис-мануалов и файлу их полнотекстового индекса SQLite FTS5,
 режим оформления интерфейса (`Light`/`Dark`), а также параметры тихого
 сбора парка: начальный последний октет подсети, количество опрашиваемых
 адресов, диапазон паузы между офисами и таймаут быстрой проверки
@@ -23,6 +24,8 @@ from typing import Any
 
 from config.settings import (
     DB_FILE_PATH,
+    MANUALS_DB_PATH,
+    MANUALS_DIR,
     OFFICES_FILE_PATH,
     REPORTS_DIR,
     USER_SETTINGS_FILE,
@@ -37,6 +40,11 @@ USER_SETTINGS_PATH: Path = USER_SETTINGS_FILE
 _DEFAULT_DB_PATH: str = str(DB_FILE_PATH)
 _DEFAULT_REPORTS_DIR: str = str(REPORTS_DIR)
 _DEFAULT_OFFICES_FILE: str = str(OFFICES_FILE_PATH)
+# Папка PDF-мануалов и файл индекса FTS5 по умолчанию; оба пути можно
+# перенести на общую сетевую папку, чтобы библиотека и готовый индекс были
+# доступны всем рабочим местам.
+_DEFAULT_MANUALS_DIR: str = str(MANUALS_DIR)
+_DEFAULT_MANUALS_DB_PATH: str = str(MANUALS_DB_PATH)
 _DEFAULT_START_OCTET: int = 50
 _DEFAULT_SCAN_COUNT: int = 4
 _DEFAULT_GENTLE_DELAY_MIN: float = 2.0
@@ -74,11 +82,18 @@ _THEME_ALIASES: dict[str, str] = {
 
 @dataclass(slots=True)
 class UserSettings:
-    """Пользовательские настройки PrintDoctor (пути, тема и параметры опроса)."""
+    """Пользовательские настройки PrintDoctor.
+
+    Хранятся пути к базе принтеров, отчётам, реестру офисов, папке
+    PDF-мануалов и файлу индекса FTS5, тема оформления и параметры тихого
+    сбора парка.
+    """
 
     db_path: str = _DEFAULT_DB_PATH
     reports_dir: str = _DEFAULT_REPORTS_DIR
     offices_file: str = _DEFAULT_OFFICES_FILE
+    manuals_dir: str = _DEFAULT_MANUALS_DIR
+    manuals_db_path: str = _DEFAULT_MANUALS_DB_PATH
     start_octet: int = _DEFAULT_START_OCTET
     scan_count: int = _DEFAULT_SCAN_COUNT
     gentle_delay_min: float = _DEFAULT_GENTLE_DELAY_MIN
@@ -154,7 +169,8 @@ def _theme(value: Any, fallback: str) -> str:
 def _normalize(settings: UserSettings) -> UserSettings:
     """Привести настройки к безопасным значениям и упорядочить паузы.
 
-    Пустые пути заменяются значениями по умолчанию, последний октет
+    Пустые пути заменяются значениями по умолчанию (в том числе папка
+    мануалов и файл индекса FTS5), последний октет
     ограничивается диапазоном `1–254`, количество адресов — размером
     подсети, таймаут проверки адреса — диапазоном `0,2–10` секунд, а
     режим оформления приводится к `Light` или `Dark`. Если максимум паузы
@@ -177,6 +193,10 @@ def _normalize(settings: UserSettings) -> UserSettings:
         db_path=_text(settings.db_path, defaults.db_path),
         reports_dir=_text(settings.reports_dir, defaults.reports_dir),
         offices_file=_text(settings.offices_file, defaults.offices_file),
+        manuals_dir=_text(settings.manuals_dir, defaults.manuals_dir),
+        manuals_db_path=_text(
+            settings.manuals_db_path, defaults.manuals_db_path
+        ),
         start_octet=_integer(
             settings.start_octet,
             defaults.start_octet,
@@ -232,6 +252,10 @@ def load_user_settings() -> UserSettings:
             reports_dir=_text(data.get("reports_dir"), defaults.reports_dir),
             offices_file=_text(
                 data.get("offices_file"), defaults.offices_file
+            ),
+            manuals_dir=_text(data.get("manuals_dir"), defaults.manuals_dir),
+            manuals_db_path=_text(
+                data.get("manuals_db_path"), defaults.manuals_db_path
             ),
             start_octet=_integer(
                 data.get("start_octet"),

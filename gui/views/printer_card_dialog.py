@@ -30,12 +30,16 @@ borderless-полями `CTkEntry` в режиме `readonly`: их можно �
 переносит её код в запрос, делает ошибку активной для промпта и сразу
 запускает поиск. Пустой запрос не ищется: список совпадений остаётся
 пустым, а `build_ai_diagnostic_prompt` получает `manual_snippets=[]`, пока
-инженер не введёт код или узел. Кнопка «Найти в мануалах» ищет совпадения
-(`search_manuals` с подсказкой модели аппарата и каскадом по коду вида
-`50.4000`) в фоновом потоке, а результаты показывают файл, номер страницы
-и сниппет с кнопкой «Открыть PDF» (SumatraPDF `-page N`, Adobe
-`/A "page=N"`, иначе браузер по умолчанию с якорем `#page=N` — Microsoft
-Edge сразу открывает нужную страницу без Adobe Acrobat).
+инженер не введёт код или узел. Кнопка «Найти в мануалах» ищет
+совпадения (`search_manuals` с подсказкой модели аппарата, строгой
+фильтрацией по модели и каскадом по коду вида `50.4000`) в фоновом
+потоке, а результаты показывают файл, номер страницы
+и сниппет с кнопкой «Открыть PDF». Пока флажок «Искать по всем мануалам»
+снят (по умолчанию), выдача ограничена мануалом самой модели: PDF чужого
+аппарата (например, CP4025) не засоряет результаты для `M521dn`. PDF
+открывается ссылкой `file:///...#page=N` через `webbrowser.open`, поэтому
+Microsoft Edge и Chrome сразу переходят на нужную страницу даже при
+установленном Adobe Reader; `os.startfile` остаётся резервным способом.
 Кнопка **«Скопировать промпт для ИИ»** собирает инженерный промпт
 (`build_ai_diagnostic_prompt`) с паспортом, износом печки, кодом ошибки и
 найденными выдержками и кладёт его в буфер обмена. Кнопка **«Снять
@@ -51,7 +55,7 @@ import os
 import sqlite3
 import subprocess
 import webbrowser
-from collections.abc import Callable, Coroutine, Iterable
+from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
@@ -61,7 +65,6 @@ from typing import Any
 import customtkinter as ctk
 
 from config.error_codes import resolve_error_code
-from config.settings import APP_DIR, MANUALS_DIR
 from config.user_settings import load_user_settings
 from connectors.ews_hp import save_raw_fingerprint
 from connectors.raw_print import send_raw_print
@@ -95,9 +98,6 @@ _KB_LIMIT: int = 8
 
 # Длина переноса строк сниппетов и подписей секции знаний, px.
 _KB_WRAP_LENGTH: int = 780
-
-# Имена исполняемых файлов Adobe Acrobat и Reader.
-_ADOBE_EXECUTABLES: tuple[str, ...] = ("Acrobat.exe", "AcroRd32.exe")
 
 # Период опроса готовности фоновой печати, мс.
 _POLL_DELAY_MS: int = 120
@@ -222,58 +222,6 @@ def _format_timestamp(value: Any) -> str:
     if text == NO_VALUE:
         return NO_VALUE
     return text.replace("T", " ")[:16]
-
-
-def _viewer_roots() -> list[Path]:
-    """Вернуть каталоги поиска внешних просмотрщиков PDF.
-
-    Первым идёт каталог приложения: портативная сборка может лежать рядом
-    с `SumatraPDF.exe`. Далее стандартные каталоги Windows из переменных
-    окружения (пустые значения пропускаются).
-    """
-    roots: list[Path] = [APP_DIR]
-    for variable in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"):
-        value = os.environ.get(variable, "").strip()
-        if value:
-            roots.append(Path(value))
-    return roots
-
-
-def _first_existing(candidates: Iterable[Path]) -> Path | None:
-    """Вернуть первый существующий файл из перечня кандидатов."""
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
-
-
-def _pdf_viewer_command(pdf_path: Path, page_num: int) -> list[str] | None:
-    """Собрать команду внешнего просмотрщика PDF с переходом на страницу.
-
-    SumatraPDF открывается флагом `-page N`, Adobe Acrobat и Reader —
-    параметром `/A "page=N"`. Если ни один из них не найден, возвращается
-    `None`: файл открывается ассоциацией Windows (`os.startfile`) без
-    перехода на страницу.
-    """
-    page = max(int(page_num), 1)
-    roots = _viewer_roots()
-    sumatra = _first_existing(
-        [root / "SumatraPDF.exe" for root in roots]
-        + [root / "SumatraPDF" / "SumatraPDF.exe" for root in roots[1:]]
-    )
-    if sumatra is not None:
-        return [str(sumatra), "-page", str(page), str(pdf_path)]
-
-    adobe = _first_existing(
-        root / "Adobe" / product / app / exe
-        for root in roots[1:]
-        for product in ("Acrobat DC", "Acrobat Reader DC", "Acrobat")
-        for app in ("Acrobat", "Reader")
-        for exe in _ADOBE_EXECUTABLES
-    )
-    if adobe is not None:
-        return [str(adobe), "/A", f"page={page}", str(pdf_path)]
-    return None
 
 
 class PrinterCardDialog(ctk.CTkToplevel):
@@ -686,7 +634,9 @@ class PrinterCardDialog(ctk.CTkToplevel):
         ИИ» кладёт структурированный текст в буфер обмена. Пустой запрос
         не ищется: список результатов остаётся пустым, пока инженер не
         введёт код ошибки или узел. Строка состояния одна и стоит над
-        кнопкой промпта.
+        кнопкой промпта. Флажок «Искать по всем мануалам» снят по
+        умолчанию: поиск строго по мануалу модели аппарата, а включение
+        флажка расширяет его на все PDF индекса.
         """
         card = self._card("База знаний и диагностика")
         ctk.CTkLabel(
@@ -723,14 +673,33 @@ class PrinterCardDialog(ctk.CTkToplevel):
             command=self._search_knowledge,
         )
         self._kb_search_button.grid(
-            row=1, column=2, sticky="e", padx=(0, 14), pady=3
+            row=1, column=2, sticky="e", padx=(0, 8), pady=3
         )
+
+        # Флажок снят по умолчанию: поиск строго по мануалу модели.
+        self._kb_all_manuals_var = ctk.BooleanVar(master=self, value=False)
+        ctk.CTkCheckBox(
+            card,
+            text="Искать по всем мануалам",
+            variable=self._kb_all_manuals_var,
+            command=self._on_manuals_scope_change,
+            height=24,
+            checkbox_width=18,
+            checkbox_height=18,
+            corner_radius=4,
+            border_width=2,
+            font=("Segoe UI", 11),
+            text_color=theme.TEXT_MUTED,
+            fg_color=theme.ACCENT,
+            hover_color=theme.ACCENT_HOVER,
+            border_color=theme.BORDER,
+        ).grid(row=1, column=3, sticky="e", padx=(0, 14), pady=3)
 
         self._kb_results_frame = ctk.CTkFrame(card, fg_color="transparent")
         self._kb_results_frame.grid(
             row=2,
             column=0,
-            columnspan=3,
+            columnspan=4,
             sticky="ew",
             padx=14,
             pady=(4, 0),
@@ -741,7 +710,7 @@ class PrinterCardDialog(ctk.CTkToplevel):
         actions.grid(
             row=4,
             column=0,
-            columnspan=3,
+            columnspan=4,
             sticky="ew",
             padx=14,
             pady=(8, 12),
@@ -771,7 +740,7 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._kb_status.grid(
             row=3,
             column=0,
-            columnspan=3,
+            columnspan=4,
             sticky="w",
             padx=14,
             pady=(4, 0),
@@ -874,7 +843,11 @@ class PrinterCardDialog(ctk.CTkToplevel):
         Поиск выполняется только по непустому запросу: при пустой строке
         результаты очищаются, а промпт для ИИ собирается без выдержек из
         мануалов (`manual_snippets=[]`), пока инженер не введёт код
-        ошибки или узел.
+        ошибки или узел. Пока флажок «Искать по всем мануалам» снят,
+        поиск идёт строго по мануалу модели аппарата; включённый флажок
+        расширяет его на все PDF индекса. Путь к индексу берётся из
+        настроек (`manuals_db_path`), поэтому общий индекс на сетевой
+        папке используется без правки кода.
         """
         query = self._kb_query.get().strip()
         if not query:
@@ -886,11 +859,19 @@ class PrinterCardDialog(ctk.CTkToplevel):
             return
 
         model_hint = self._model_text()
+        strict_model = not self._kb_all_manuals_var.get()
+        db_path = Path(load_user_settings().manuals_db_path)
         self._kb_search_button.configure(state="disabled")
         self._set_kb_status("Поиск по базе сервис-мануалов...")
         if self._run_coroutine is None:
             try:
-                results = search_manuals(query, model_hint, _KB_LIMIT)
+                results = search_manuals(
+                    query,
+                    model_hint,
+                    _KB_LIMIT,
+                    db_path=db_path,
+                    strict_model=strict_model,
+                )
             except (OSError, sqlite3.Error, ValueError) as exc:
                 self._kb_search_button.configure(state="normal")
                 self._set_kb_status(f"Поиск: {exc}", error=True)
@@ -898,16 +879,36 @@ class PrinterCardDialog(ctk.CTkToplevel):
             self._on_search_done((results, None))
             return
         self._run_coroutine(
-            self._search_task(query, model_hint), self._on_search_done
+            self._search_task(query, model_hint, db_path, strict_model),
+            self._on_search_done,
         )
 
+    def _on_manuals_scope_change(self) -> None:
+        """Повторить поиск при смене области поиска по мануалам.
+
+        Флажок «Искать по всем мануалам» меняет набор PDF, поэтому по уже
+        введённому запросу поиск выполняется заново; пустой запрос
+        остаётся без изменений.
+        """
+        if self._kb_query.get().strip():
+            self._search_knowledge()
+
     async def _search_task(
-        self, query: str, model_hint: str
+        self,
+        query: str,
+        model_hint: str,
+        db_path: Path,
+        strict_model: bool,
     ) -> tuple[list[dict[str, Any]], str | None]:
         """Выполнить поиск по индексу мануалов в отдельном потоке."""
         try:
             results = await asyncio.to_thread(
-                search_manuals, query, model_hint, _KB_LIMIT
+                search_manuals,
+                query,
+                model_hint,
+                _KB_LIMIT,
+                db_path,
+                strict_model,
             )
         except (OSError, sqlite3.Error, ValueError) as exc:
             return [], f"{type(exc).__name__}: {exc}"
@@ -925,26 +926,34 @@ class PrinterCardDialog(ctk.CTkToplevel):
             self._set_kb_status(f"Поиск не выполнен: {error}", error=True)
             return
         self._render_kb_results(results)
+        scope = (
+            ""
+            if self._kb_all_manuals_var.get()
+            else " · строго по модели аппарата"
+        )
         if results:
             self._set_kb_status(
-                f"Найдено страниц мануалов: {len(results)}"
+                f"Найдено страниц мануалов: {len(results)}{scope}"
             )
         else:
             self._set_kb_status(
-                "Совпадений нет: измените запрос или проиндексируйте manuals/"
+                "Совпадений нет: измените запрос, включите «Искать по всем "
+                "мануалам» или проиндексируйте папку мануалов"
             )
 
     def _open_pdf(self, file_name: str, page_num: int) -> None:
-        """Открыть PDF-мануал на найденной странице.
+        """Открыть PDF-мануал на найденной странице в браузере.
 
-        SumatraPDF запускается с флагом `-page N`, Adobe Acrobat/Reader —
-        с параметром `/A "page=N"`. Если ни одна из этих программ не
-        найдена, файл открывается браузером по умолчанию ссылкой
-        `file:///...#page=N`: Microsoft Edge и другие Chromium-браузеры
-        сразу переходят на нужную страницу, поэтому Adobe Acrobat для
-        просмотра мануала не требуется.
+        Основной способ — ссылка `file:///...#page=N` через
+        `webbrowser.open`: Microsoft Edge и Chrome переходят на нужную
+        страницу PDF независимо от того, что ассоциацией PDF в Windows
+        назначен Adobe Reader. Если браузер не открылся
+        (`webbrowser.open` вернул `False` или выбросил ошибку), файл
+        открывается ассоциацией Windows (`os.startfile`) — без перехода
+        на страницу. Папка мануалов берётся из настроек
+        (`manuals_dir`), поэтому работает и для сетевой библиотеки.
         """
-        path = MANUALS_DIR / str(file_name)
+        path = Path(load_user_settings().manuals_dir) / str(file_name)
         if not path.is_file():
             self._set_kb_status(
                 f"Файл мануала не найден: {path}", error=True
@@ -952,37 +961,29 @@ class PrinterCardDialog(ctk.CTkToplevel):
             return
 
         page = max(int(page_num), 1)
-        command = _pdf_viewer_command(path, page)
-        if command is not None:
-            try:
-                subprocess.Popen(command)
-            except OSError:
-                # Внешний просмотрщик не запустился — пробуем браузер.
-                pass
-            else:
-                self._set_kb_status(
-                    f"Открыт мануал: {path.name}, стр. {page}"
-                )
-                return
-        self._open_pdf_in_browser(path, page)
-
-    def _open_pdf_in_browser(self, path: Path, page_num: int) -> None:
-        """Открыть PDF в браузере по умолчанию сразу на нужной странице.
-
-        Ссылка `file:///.../manual.pdf#page=N` поддерживается Microsoft
-        Edge и остальными Chromium-браузерами: они переходят на страницу
-        `N` без SumatraPDF и Adobe Acrobat.
-        """
-        page = max(int(page_num), 1)
         uri = f"{path.resolve().as_uri()}#page={page}"
         try:
-            webbrowser.open(uri)
-        except (OSError, webbrowser.Error) as exc:
+            opened = bool(webbrowser.open(uri))
+        except (OSError, webbrowser.Error):
+            opened = False
+        if opened:
+            self._set_kb_status(f"Открыт мануал: {path.name}, стр. {page}")
+            return
+
+        starter = getattr(os, "startfile", None)
+        if starter is None:
+            self._set_kb_status(
+                "Не удалось открыть PDF: браузер недоступен", error=True
+            )
+            return
+        try:
+            starter(str(path))
+        except OSError as exc:
             self._set_kb_status(
                 f"Не удалось открыть PDF: {exc}", error=True
             )
             return
-        self._set_kb_status(f"Открыт мануал: {path.name}, стр. {page}")
+        self._set_kb_status(f"Открыт мануал: {path.name}")
 
     def _copy_ai_prompt(self) -> None:
         """Собрать промпт для внешней LLM и скопировать его в буфер.

@@ -11,8 +11,17 @@
 каждого PDF: титул и оглавление содержат обозначение аппарата, поэтому
 токены моделей (`M521`, `M1536`, `137fnw`, `M1214`) становятся тегами
 файла (`detected_models`) и приоритезируют поиск мануала для конкретной
-модели (`search_manuals` с `model_hint`). Служебные токены (`1200dpi`,
-`600mm`, `2GB`) отбрасываются, одиночные упоминания — тоже.
+модели (`search_manuals` с `model_hint`). Теги берутся и из имени файла
+(`hp_laserjet_pro_mfp_m521_sm.pdf` → `M521`): инженер называет мануал по
+аппарату, даже если титул PDF распознан без кода модели. Служебные токены
+(`1200dpi`, `600mm`, `2GB`) отбрасываются, одиночные упоминания в тексте —
+тоже.
+
+Поиск по умолчанию строгий (`search_manuals(strict_model=True)`): если в
+индексе есть мануал самой модели аппарата, в выдаче остаются только его
+страницы, поэтому мануал чужого принтера (например, CP4025) не засоряет
+результаты для `M521dn`. Расширить поиск на все PDF можно флажком
+«Искать по всем мануалам» в карточке принтера.
 
 Код ошибки с точкой (`50.4000`, `30.0023`) ищется «умным каскадом»: если
 точное совпадение не найдено, `search_manuals` сокращает подгруппу
@@ -428,12 +437,52 @@ def _normalize_page_text(text: str) -> str:
     return re.sub(r"\s+", " ", str(text or "")).strip()
 
 
+def _filename_model_tokens(pdf_path: Path) -> list[str]:
+    """Извлечь теги моделей из имени PDF-файла.
+
+    Имя разбирается как текст: разделители `_`, `-`, точки и пробелы
+    заменяются пробелами, поэтому `hp_laserjet_pro_mfp_m521_sm.pdf` даёт
+    тег `M521`. Теги файла приоритетнее тегов текста: инженер называет
+    мануал по модели аппарата, даже если титул PDF распознан без кода.
+    Возвращается не более `_MAX_MODEL_TAGS` тегов в верхнем регистре.
+    """
+    stem = re.sub(r"[\W_]+", " ", pdf_path.stem, flags=re.UNICODE)
+    tokens: list[str] = []
+    for token in (
+        *_MODEL_CODE_RE.findall(stem),
+        *_SERIES_CODE_RE.findall(stem),
+    ):
+        upper = token.upper()
+        if _is_plausible_model_token(upper) and upper not in tokens:
+            tokens.append(upper)
+    return tokens[:_MAX_MODEL_TAGS]
+
+
+def _merge_model_tokens(
+    primary: Sequence[str], secondary: Sequence[str]
+) -> list[str]:
+    """Объединить теги моделей файла и текста без повторов.
+
+    Теги `primary` (имя файла) идут первыми, затем добавляются теги
+    `secondary` (первые страницы PDF): при совпадении приоритет остаётся
+    за тегом файла. Результат ограничен `_MAX_MODEL_TAGS` тегами.
+    """
+    merged: list[str] = []
+    for token in (*primary, *secondary):
+        key = token.strip().upper()
+        if not key or key in merged:
+            continue
+        merged.append(key)
+    return merged[:_MAX_MODEL_TAGS]
+
+
 def _read_pdf_pages(pdf_path: Path) -> tuple[list[tuple[int, str]], list[str]]:
     """Прочитать PDF постранично и извлечь теги моделей.
 
     Возвращает пары `(номер_страницы, текст)` только для страниц с
     извлечённым текстом (сканы без OCR пропускаются) и список тегов
-    моделей, найденных в первых `_MODEL_SCAN_PAGES` страницах.
+    моделей: сначала теги имени файла (`hp_laserjet_pro_mfp_m521_sm.pdf` →
+    `M521`), затем теги первых `_MODEL_SCAN_PAGES` страниц.
 
     Ошибки чтения (`PdfReadError`, `OSError`, `ValueError`, `KeyError`,
     `TypeError`, `NotImplementedError`) пробрасываются вызывающему коду:
@@ -458,7 +507,10 @@ def _read_pdf_pages(pdf_path: Path) -> tuple[list[tuple[int, str]], list[str]]:
             sample_texts.append(text)
         pages.append((page_num, text))
 
-    return pages, extract_model_tokens(sample_texts)
+    models = _merge_model_tokens(
+        _filename_model_tokens(pdf_path), extract_model_tokens(sample_texts)
+    )
+    return pages, models
 
 
 def _pdf_files(manuals_dir: Path) -> list[Path]:
@@ -549,14 +601,14 @@ def index_manuals_dir(
     """Проиндексировать папку `manuals/` постранично в SQLite FTS5.
 
     Каждый PDF читается `pypdf`, текст страниц пишется в виртуальную
-    таблицу `manual_pages`, а теги моделей с первых `_MODEL_SCAN_PAGES`
-    страниц — в колонку `detected_models` каждой страницы и в служебную
-    таблицу `manual_files`. Файлы, удалённые из папки, убираются из
-    индекса.
+    таблицу `manual_pages`, а теги моделей — из имени файла и с первых
+    `_MODEL_SCAN_PAGES` страниц — в колонку `detected_models` каждой
+    страницы и в служебную таблицу `manual_files`. Файлы, удалённые из
+    папки, убираются из индекса.
 
     Повторный вызов по умолчанию инкрементальный: PDF с прежними
     размером и временем правки пропускаются (`skipped`), поэтому кнопка
-    «Проиндексировать папку manuals/» в «Настройках» отрабатывает быстро.
+    «Проиндексировать папку мануалов» в «Настройках» отрабатывает быстро.
     `force=True` перечитывает все файлы. `progress_callback` вызывается
     после каждого файла с аргументами `(обработано, всего, имя_файла)`.
 
@@ -721,6 +773,29 @@ def _matches_model(tags: str, hint_tokens: Sequence[str]) -> bool:
     return False
 
 
+def _model_files(
+    connection: sqlite3.Connection, hint_tokens: Sequence[str]
+) -> set[str]:
+    """Вернуть имена мануалов, привязанных к модели аппарата (`model_hint`).
+
+    Сравнение выполняется по тегам `detected_models` служебной таблицы
+    `manual_files` тем же правилом, что и в `_matches_model` (точное
+    совпадение либо общий префикс). Пустое множество означает, что в
+    индексе нет мануала этой модели, поэтому строгая фильтрация в
+    `search_manuals` не применяется.
+    """
+    if not hint_tokens:
+        return set()
+    rows = connection.execute(
+        "SELECT file_name, detected_models FROM manual_files"
+    ).fetchall()
+    return {
+        str(row["file_name"])
+        for row in rows
+        if _matches_model(str(row["detected_models"] or ""), hint_tokens)
+    }
+
+
 def _clean_snippet(text: str) -> str:
     """Свернуть пробелы сниппета FTS5 и обрезать его до читаемой длины."""
     compact = re.sub(r"\s+", " ", str(text or "")).strip()
@@ -811,6 +886,7 @@ def search_manuals(
     model_hint: str | None = None,
     limit: int = 10,
     db_path: Path | None = None,
+    strict_model: bool = True,
 ) -> list[dict[str, Any]]:
     """Найти страницы сервис-мануалов по запросу с приоритетом модели.
 
@@ -823,6 +899,13 @@ def search_manuals(
     совпадение не дало строк, автоматически выполняется каскад
     `_error_code_cascade`: код сокращается до `50.4` / `30.00`, а затем
     ищется группа с английским диагностическим словом (`"50" AND "fuser"`).
+
+    `strict_model=True` (по умолчанию) включает строгую фильтрацию: если
+    в индексе есть хотя бы один PDF, привязанный к модели аппарата
+    (`model_hint`), в выдаче остаются только его страницы. Поэтому мануал
+    чужого принтера (CP4025) не попадает в результаты для `M521dn`.
+    `strict_model=False` (флажок «Искать по всем мануалам») возвращает
+    совпадения по всем PDF индекса.
 
     Мануалы, привязанные к модели аппарата (тег `detected_models` совпал с
     токенами `model_hint`), поднимаются в начало списка и помечаются
@@ -856,6 +939,14 @@ def search_manuals(
             if expression == match_expr:
                 continue
             rows = _fetch_match_rows(connection, expression, fetch_limit)
+        # Строгий режим: если в индексе есть мануал самой модели, страницы
+        # чужих аппаратов отбрасываются (пустое множество — фильтра нет).
+        model_files = (
+            _model_files(connection, hint_tokens) if strict_model else set()
+        )
+
+    if model_files:
+        rows = [row for row in rows if str(row["file_name"]) in model_files]
 
     ranked: list[tuple[float, dict[str, Any]]] = []
     for row in rows:
