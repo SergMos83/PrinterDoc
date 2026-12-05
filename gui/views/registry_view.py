@@ -11,6 +11,9 @@ KPI-карточки (`Всего устройств`, `Онлайн`, `Треб
 KPI-карточки кликабельны: щелчок левой кнопкой по самой карточке или по
 её подписям применяет соответствующий фильтр таблицы (`Все`, `Онлайн`,
 `Требуют ТО`, `Офлайн`) и подсвечивает активную пилюлю панели фильтров.
+Карточка, соответствующая текущему фильтру, выделяется акцентной рамкой
+(`border_width=2`, `border_color=theme.ACCENT`), неактивные остаются с
+тонкой рамкой цвета границ `theme.BORDER`.
 
 Рядом с кнопкой «Обновить базу» находится компактный индикатор состояния
 задачи (полоса прогресса и подпись `Готово` / `Опрос: X / Y`): щелчок по
@@ -97,6 +100,15 @@ _KPI_FILTERS: dict[str, str] = {
     "service": _FILTER_SERVICE,
     "offline": _FILTER_OFFLINE,
 }
+
+# Обратное соответствие «фильтр таблицы → KPI-карточка» для подсветки.
+_KPI_BY_FILTER: dict[str, str] = {
+    value: key for key, value in _KPI_FILTERS.items()
+}
+
+# Рамки KPI-карточек: активная — акцентная, остальные — тонкие цвета границ.
+_KPI_BORDER_ACTIVE: int = 2
+_KPI_BORDER_IDLE: int = 1
 
 # Период аналитики для колонок «Ошибки / 1 000 стр.» и «Ресурс печки».
 _ANALYTICS_DAYS: int = 30
@@ -235,6 +247,7 @@ class RegistryView(ctk.CTkFrame):
         self._build_kpi()
         self._build_actions()
         self._build_table()
+        self._refresh_kpi_selection()
 
     def _build_kpi(self) -> None:
         """Создать четыре KPI-карточки состояния парка."""
@@ -244,6 +257,7 @@ class RegistryView(ctk.CTkFrame):
             row.grid_columnconfigure(column, weight=1, uniform="kpi")
 
         self._kpi_values: dict[str, ctk.CTkLabel] = {}
+        self._kpi_cards: dict[str, ctk.CTkFrame] = {}
         cards = (
             ("total", "Всего устройств", theme.TEXT_PRIMARY),
             ("online", "Онлайн", theme.SUCCESS),
@@ -255,6 +269,8 @@ class RegistryView(ctk.CTkFrame):
                 row,
                 fg_color=theme.SURFACE,
                 corner_radius=10,
+                border_width=_KPI_BORDER_IDLE,
+                border_color=theme.BORDER,
                 cursor="hand2",
             )
             card.grid(
@@ -285,6 +301,7 @@ class RegistryView(ctk.CTkFrame):
             )
             value.grid(row=1, column=0, sticky="w", padx=14, pady=(0, 12))
             self._kpi_values[key] = value
+            self._kpi_cards[key] = card
             for widget in (card, title_label, value):
                 self._bind_kpi_click(widget, key)
 
@@ -306,7 +323,28 @@ class RegistryView(ctk.CTkFrame):
         selected = _KPI_FILTERS.get(key, _FILTER_ALL)
         self._filter = selected
         self._filter_switch.set(selected)
+        self._refresh_kpi_selection()
         self._render_table()
+
+    def _refresh_kpi_selection(self) -> None:
+        """Подсветить KPI-карточку, соответствующую активному фильтру.
+
+        Выбранная карточка получает акцентную рамку (`border_width=2`,
+        `border_color=theme.ACCENT`), остальные — тонкую рамку цвета
+        границ (`border_width=1`, `theme.BORDER`). У фильтра «Архив»
+        своей карточки нет, поэтому в нём подсветка снимается со всех
+        четырёх карточек. Цвета заданы парами «светлая/тёмная», поэтому
+        CustomTkinter сам перекрашивает рамку при смене темы.
+        """
+        active = _KPI_BY_FILTER.get(self._filter)
+        for key, card in self._kpi_cards.items():
+            selected = key == active
+            card.configure(
+                border_width=(
+                    _KPI_BORDER_ACTIVE if selected else _KPI_BORDER_IDLE
+                ),
+                border_color=theme.ACCENT if selected else theme.BORDER,
+            )
 
     def _build_actions(self) -> None:
         """Создать панель действий: обновление, индикатор, экспорт и удаление."""
@@ -703,8 +741,9 @@ class RegistryView(ctk.CTkFrame):
         self._render_table()
 
     def _on_filter_change(self, selected: str) -> None:
-        """Переключить фильтр-пилюлю и перерисовать таблицу."""
+        """Переключить фильтр-пилюлю, подсветку KPI и перерисовать таблицу."""
         self._filter = selected if selected in _FILTERS else _FILTER_ALL
+        self._refresh_kpi_selection()
         self._render_table()
 
     def _display_status(self, device: dict[str, Any]) -> str:
