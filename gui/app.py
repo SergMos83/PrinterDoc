@@ -24,6 +24,12 @@
 активная кнопка запуска превращается в «Остановить» и сканирование
 завершается с сохранением уже собранных снимков. `print()` и `input()` не
 используются.
+
+Горячие клавиши `Ctrl+C` / `Ctrl+V` / `Ctrl+X` / `Ctrl+A` работают в
+полях ввода (`CTkEntry`, `CTkTextbox`) независимо от раскладки: обработчик
+`_on_ctrl_keypress` определяет клавишу по физическому коду Windows и
+генерирует стандартные виртуальные события Tk, поэтому в русской
+раскладке копирование и вставка не «залипают».
 """
 
 from __future__ import annotations
@@ -72,6 +78,23 @@ _NAV_ITEMS: tuple[tuple[str, str], ...] = (
     (_VIEW_SCANNER, "scanner"),
     (_VIEW_ANALYTICS, "analytics"),
     (_VIEW_SETTINGS, "settings"),
+)
+
+# Маска состояния Ctrl в событии клавиатуры Tk (`event.state & 0x4`).
+_CTRL_STATE_MASK: int = 0x4
+
+# Физические коды клавиш Windows (`event.keycode`) → виртуальные события Tk.
+_CTRL_VIRTUAL_EVENTS: dict[int, str] = {
+    65: "<<SelectAll>>",
+    67: "<<Copy>>",
+    86: "<<Paste>>",
+    88: "<<Cut>>",
+}
+
+# Латинские keysym клавиш: в этой раскладке Tk обрабатывает Ctrl сам,
+# поэтому повторная генерация виртуального события дала бы двойную вставку.
+_CTRL_LATIN_KEYSYMS: frozenset[str] = frozenset(
+    {"a", "c", "v", "x", "A", "C", "V", "X"}
 )
 
 
@@ -183,6 +206,7 @@ class PrintDoctorApp(ctk.CTk):
 
         init_db()
         self._build_layout()
+        self.bind_all("<Control-KeyPress>", self._on_ctrl_keypress)
         self._start_async_loop()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
@@ -289,6 +313,33 @@ class PrintDoctorApp(ctk.CTk):
         for view in self._views.values():
             view.grid(row=0, column=0, sticky="nsew")
             view.grid_remove()
+
+    def _on_ctrl_keypress(self, event: Any) -> str | None:
+        """Продублировать `Ctrl+C/V/X/A` виртуальными событиями Tk.
+
+        В русской раскладке клавиши `C`, `V`, `X`, `A` дают кириллические
+        keysym (`Cyrillic_es`, `Cyrillic_em` и т. п.), поэтому стандартные
+        привязки Tk не срабатывают и копирование в `CTkEntry` /
+        `CTkTextbox` не работает. Обработчик определяет клавишу по
+        физическому коду Windows (`event.keycode`), когда удерживается
+        Ctrl (маска `0x4`), и генерирует соответствующее виртуальное
+        событие у виджета под фокусом. В латинской раскладке событие уже
+        обработано штатной привязкой, поэтому обработчик его не повторяет.
+        """
+        if not int(event.state) & _CTRL_STATE_MASK:
+            return None
+
+        virtual_event = _CTRL_VIRTUAL_EVENTS.get(int(event.keycode))
+        if virtual_event is None:
+            return None
+        if str(event.keysym) in _CTRL_LATIN_KEYSYMS:
+            return None
+
+        generate = getattr(event.widget, "event_generate", None)
+        if not callable(generate):
+            return None
+        generate(virtual_event)
+        return "break"
 
     def _refresh_nav(self) -> None:
         """Подсветить кнопку активного раздела боковой панели."""

@@ -29,6 +29,13 @@ MAC-адрес → IP (`sn:` / `mac:` / `ip:`). Если аппарат рань
 `ARCHIVE_MISSED_THRESHOLD` (10) сканирований подряд, скрывается из
 `list_devices`, но возвращается в список сразу после успешного опроса.
 
+Если модель не распознана, но аппарат прислал телеметрию или оставил
+журнал `device_events`, в списке устройств и рейтинге «Топ-5»
+показывается `UNKNOWN_MODEL` («Неизвестная модель») — строки без названия
+не выпадают из интерфейса. При пустом или нулевом `last_page_count`
+общий пробег (`total_pages`) берётся как максимум `event_page_count` из
+`device_events`.
+
 Не-принтеры (IP-камеры, видеорегистраторы, сетевое оборудование —
 `NON_PRINTER_KEYWORDS`) удаляются из базы функцией
 `purge_non_printer_devices`, которая вызывается при инициализации файла и
@@ -323,6 +330,46 @@ def _row_value(row: Any, key: str, fallback: Any = None) -> Any:
         keys = row.keys()
         return row[key] if key in keys else fallback
     return fallback
+
+
+def _device_model_label(
+    model: Any,
+    has_events: bool,
+    has_telemetry: bool,
+) -> str | None:
+    """Вернуть подпись модели аппарата, заполнив пустое название.
+
+    Если модель не распознана, но аппарат оставил журнал событий
+    (`device_events`) или телеметрию опроса, вместо пустой строки
+    возвращается `UNKNOWN_MODEL` («Неизвестная модель»): строка списка
+    устройств и рейтинга «Топ-5» всегда остаётся подписанной. Для записи
+    без единого признака опроса возвращается `None` — интерфейс показывает
+    прочерк.
+    """
+    text = _text_or_none(model)
+    if text is not None:
+        return text
+    if has_events or has_telemetry:
+        return UNKNOWN_MODEL
+    return None
+
+
+def _device_has_telemetry(device: Any) -> bool:
+    """Проверить, что аппарат отдал телеметрию при успешном опросе.
+
+    Признаками телеметрии считаются заполненные счётчики
+    (`last_page_count`, `last_toner_black`, `last_jams_total`) и поля
+    идентификации из EWS (`serial_number`, `firmware`, `product_number`,
+    `hostname`). Функция нужна для подстановки `UNKNOWN_MODEL` в списке
+    устройств и в рейтинге «Топ-5».
+    """
+    for key in ("last_page_count", "last_toner_black", "last_jams_total"):
+        if _int_or_none(_row_value(device, key)) is not None:
+            return True
+    for key in ("serial_number", "firmware", "product_number", "hostname"):
+        if _text_or_none(_row_value(device, key)) is not None:
+            return True
+    return False
 
 
 def _toner_black(snapshot: dict[str, Any]) -> int | None:
@@ -1187,6 +1234,33 @@ def _page_deltas(connection: sqlite3.Connection) -> dict[str, int | None]:
     return deltas
 
 
+def _event_summary(
+    connection: sqlite3.Connection,
+) -> tuple[set[str], dict[str, int]]:
+    """Собрать ключи аппаратов с журналом ошибок и их счётчики страниц.
+
+    Возвращает пару «множество ключей с событиями» и «максимальный
+    `event_page_count` по каждому аппарату». Второй словарь служит
+    резервом общего пробега (`total_pages`), когда
+    `devices.last_page_count` пуст или равен нулю: счётчик страниц на
+    момент ошибки не меньше фактического пробега аппарата.
+    """
+    rows = connection.execute(
+        "SELECT device_key, MAX(event_page_count) AS pages "
+        "FROM device_events GROUP BY device_key"
+    ).fetchall()
+
+    with_events: set[str] = set()
+    pages: dict[str, int] = {}
+    for row in rows:
+        device_key = str(row["device_key"])
+        with_events.add(device_key)
+        value = _int_or_none(row["pages"])
+        if value is not None and value > 0:
+            pages[device_key] = value
+    return with_events, pages
+
+
 def is_consumable_event(code: str) -> bool:
     """Проверить, относится ли код журнала к расходным материалам.
 
@@ -1465,10 +1539,11 @@ def get_period_analytics(
     Возвращает словарь с ключами `devices` (полная статистика по каждому
     аппарату), `top_usage` (до пяти аппаратов с наибольшим приростом
     страниц) и `top_errors` (до пяти аппаратов с наибольшим числом
-    аппаратных ошибок, без кодов `10.xxxx` и `41.03`). В выборки «Топ-5»
-    попадают только аппараты с известной моделью: записи с пустым или
-    отсутствующим `devices.model` в блоках лидеров не учитываются, иначе
-    строку рейтинга невозможно подписать моделью.
+    аппаратных ошибок, без кодов `10.xxxx` и `41.03`). Если модель не
+    распознана, но аппарат прислал телеметрию или оставил журнал ошибок
+    `device_events`, в поле `model` показывается `UNKNOWN_MODEL`
+    («Неизвестная модель»): записи без названия больше не выпадают из
+    списка устройств и рейтинга «Топ-5».
     """
     lower, upper, previous_only = _resolve_period_bounds(
         days, date_from, date_to
@@ -1570,12 +1645,21 @@ def get_period_analytics(
             hardware_errors_count,
         )
 
+        # Пустая модель у опрошенного аппарата подписывается «Неизвестная
+        # модель», чтобы строка списка и рейтинга «Топ-5» не оставалась
+        # без названия.
+        model_label = _device_model_label(
+            meta.get("model"),
+            bool(device_events),
+            bool(rows),
+        )
+
         devices.append(
             {
                 "device_key": device_key,
                 "office_code": office_code,
                 "ip": ip,
-                "model": _text_or_none(meta.get("model")),
+                "model": model_label,
                 "serial_number": _text_or_none(meta.get("serial_number")),
                 "start_pages": start_pages,
                 "end_pages": end_pages,
@@ -1810,6 +1894,13 @@ def list_devices(
     снимков, либо `None`) и `last_new_events` (количество новых ошибок
     последнего опроса).
 
+    Пустая модель опрошенного аппарата заменяется текстом
+    `UNKNOWN_MODEL` («Неизвестная модель»), если у него есть журнал
+    `device_events` или телеметрия: список устройств не теряет строку без
+    подписи. Если `last_page_count` пуст или равен нулю, а в журнале
+    событий есть `event_page_count > 0`, в качестве общего пробега
+    (`total_pages`) подставляется максимум `page_count` из `device_events`.
+
     Аппараты с `is_archived = 1` (10 и более пропущенных сканирований
     подряд) по умолчанию скрываются: они возвращаются только при
     `include_archived=True` — этот режим включает флажок «Показать архив»
@@ -1828,6 +1919,7 @@ def list_devices(
         _purge_non_printer_devices(connection)
         rows = connection.execute(query).fetchall()
         deltas = _page_deltas(connection)
+        event_keys, event_pages = _event_summary(connection)
 
     devices: list[dict[str, Any]] = []
     for row in rows:
@@ -1838,6 +1930,17 @@ def list_devices(
         device["is_supported"] = _int_or_none(device.get("is_supported"))
         device["is_archived"] = _int_or_none(device.get("is_archived")) or 0
         device["notes"] = str(device.get("notes") or "")
+        device["model"] = _device_model_label(
+            device.get("model"),
+            device_key in event_keys,
+            _device_has_telemetry(device),
+        )
+        # Резерв общего пробега: при пустом или нулевом счётчике страниц
+        # берётся максимум `page_count` из журнала аппаратных событий.
+        if not _int_or_none(device.get("last_page_count")):
+            fallback_pages = event_pages.get(device_key)
+            if fallback_pages is not None:
+                device["last_page_count"] = fallback_pages
         devices.append(device)
     return devices
 

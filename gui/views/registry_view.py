@@ -8,6 +8,10 @@ KPI-карточки (`Всего устройств`, `Онлайн`, `Треб
 с колонками статуса, филиала, модели, IP/серийного номера, пробега с
 дельтой, ошибок на 1 000 страниц, ресурса печки и заметки инженера.
 
+KPI-карточки кликабельны: щелчок левой кнопкой по самой карточке или по
+её подписям применяет соответствующий фильтр таблицы (`Все`, `Онлайн`,
+`Требуют ТО`, `Офлайн`) и подсвечивает активную пилюлю панели фильтров.
+
 Рядом с кнопкой «Обновить базу» находится компактный индикатор состояния
 задачи (полоса прогресса и подпись `Готово` / `Опрос: X / Y`): щелчок по
 нему открывает журнал сканирования, а прогресс обновляется из
@@ -74,15 +78,25 @@ _COLUMNS: tuple[tuple[str, str, int], ...] = (
 
 # Фильтры таблицы реестра.
 _FILTER_ALL: str = "Все"
+_FILTER_ONLINE: str = "Онлайн"
 _FILTER_SERVICE: str = "Требуют ТО"
 _FILTER_OFFLINE: str = "Офлайн"
 _FILTER_ARCHIVE: str = "Архив"
 _FILTERS: tuple[str, ...] = (
     _FILTER_ALL,
+    _FILTER_ONLINE,
     _FILTER_SERVICE,
     _FILTER_OFFLINE,
     _FILTER_ARCHIVE,
 )
+
+# Соответствие KPI-карточек фильтрам таблицы (щелчок по карточке).
+_KPI_FILTERS: dict[str, str] = {
+    "total": _FILTER_ALL,
+    "online": _FILTER_ONLINE,
+    "service": _FILTER_SERVICE,
+    "offline": _FILTER_OFFLINE,
+}
 
 # Период аналитики для колонок «Ошибки / 1 000 стр.» и «Ресурс печки».
 _ANALYTICS_DAYS: int = 30
@@ -237,7 +251,12 @@ class RegistryView(ctk.CTkFrame):
             ("offline", "Офлайн / Архив", theme.DANGER),
         )
         for column, (key, title, color) in enumerate(cards):
-            card = ctk.CTkFrame(row, fg_color=theme.SURFACE, corner_radius=10)
+            card = ctk.CTkFrame(
+                row,
+                fg_color=theme.SURFACE,
+                corner_radius=10,
+                cursor="hand2",
+            )
             card.grid(
                 row=0,
                 column=column,
@@ -245,22 +264,49 @@ class RegistryView(ctk.CTkFrame):
                 padx=(0 if column == 0 else 8, 0),
             )
             card.grid_columnconfigure(0, weight=1)
-            ctk.CTkLabel(
+            title_label = ctk.CTkLabel(
                 card,
                 text=title,
                 anchor="w",
                 font=("Segoe UI", 11),
                 text_color=theme.TEXT_MUTED,
-            ).grid(row=0, column=0, sticky="w", padx=14, pady=(12, 0))
+                cursor="hand2",
+            )
+            title_label.grid(
+                row=0, column=0, sticky="w", padx=14, pady=(12, 0)
+            )
             value = ctk.CTkLabel(
                 card,
                 text=NO_VALUE,
                 anchor="w",
                 font=("Segoe UI", 26, "bold"),
                 text_color=color,
+                cursor="hand2",
             )
             value.grid(row=1, column=0, sticky="w", padx=14, pady=(0, 12))
             self._kpi_values[key] = value
+            for widget in (card, title_label, value):
+                self._bind_kpi_click(widget, key)
+
+    def _bind_kpi_click(self, widget: Any, key: str) -> None:
+        """Связать элемент KPI-карточки с фильтром таблицы реестра."""
+        widget.bind(
+            "<Button-1>",
+            lambda _event, name=key: self._apply_kpi_filter(name),
+        )
+
+    def _apply_kpi_filter(self, key: str) -> None:
+        """Применить фильтр таблицы по щелчку на KPI-карточке.
+
+        Активная пилюля панели фильтров подсвечивается методом `set`,
+        поэтому состояние кнопок всегда совпадает с выбранной карточкой:
+        `Всего устройств` → «Все», `Онлайн` → «Онлайн», `Требуют ТО /
+        Ошибки` → «Требуют ТО», `Офлайн / Архив` → «Офлайн».
+        """
+        selected = _KPI_FILTERS.get(key, _FILTER_ALL)
+        self._filter = selected
+        self._filter_switch.set(selected)
+        self._render_table()
 
     def _build_actions(self) -> None:
         """Создать панель действий: обновление, индикатор, экспорт и удаление."""
@@ -570,6 +616,8 @@ class RegistryView(ctk.CTkFrame):
             return archived
         if archived:
             return False
+        if self._filter == _FILTER_ONLINE:
+            return self._is_online(device)
         if self._filter == _FILTER_SERVICE:
             return self._needs_service(device)
         if self._filter == _FILTER_OFFLINE:

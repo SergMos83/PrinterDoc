@@ -13,10 +13,15 @@
 Окно выводит паспорт (`Модель`, `S/N`, `MAC`, `IP`, `Филиал`, `Адрес`,
 `Телефон`), уровни расходных материалов, аналитику износа (дневной пробег,
 коэффициент нагрузки, остаток ресурса печки и прогноз дней до ТО) и
-расшифрованный журнал аппаратных ошибок. Действия: «Открыть EWS в
-браузере», «Печать сервисного листа (RAW 9100)» и «Сохранить паспорт
-(HTML)» — после сохранения HTML показывается баннер с кнопками
-«Открыть файл» и «Открыть папку».
+расшифрованный журнал аппаратных ошибок. Значения паспорта показаны
+borderless-полями `CTkEntry` в режиме `readonly`: их можно выделить мышью и
+скопировать через `Ctrl+C`, не опасаясь случайной правки. Действия:
+«Открыть EWS в браузере», «Печать сервисного листа (RAW 9100)»,
+«Сохранить паспорт (HTML)» — после сохранения HTML показывается баннер с
+кнопками «Открыть файл» и «Открыть папку». Для устройства из базы в нижней
+панели доступна красная кнопка «Удалить устройство»: она подтверждает
+удаление через `tkinter.messagebox.askyesno`, вызывает
+`storage.db.delete_device`, обновляет представления и закрывает карточку.
 """
 
 from __future__ import annotations
@@ -30,7 +35,7 @@ from collections.abc import Callable, Coroutine
 from concurrent.futures import Future
 from datetime import datetime
 from pathlib import Path
-from tkinter import ttk
+from tkinter import messagebox, ttk
 from typing import Any
 
 import customtkinter as ctk
@@ -43,6 +48,7 @@ from gui import theme
 from reporting.builder import build_printer_report
 from storage.db import (
     compute_device_health_metrics,
+    delete_device,
     get_device_latest_report_data,
     get_period_analytics,
     list_devices,
@@ -54,7 +60,7 @@ from storage.db import (
 NO_VALUE: str = "—"
 
 # Окно карточки и период аналитики износа (дней).
-_WINDOW_SIZE: str = "960x820"
+_WINDOW_SIZE: str = "1080x820"
 _ANALYTICS_DAYS: int = 30
 
 # Период опроса готовности фоновой печати, мс.
@@ -372,9 +378,18 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._build_actions(footer)
 
     def _build_passport(self) -> None:
-        """Создать блок паспорта устройства: модель, номера и контакты."""
+        """Создать блок паспорта устройства: модель, номера и контакты.
+
+        Значения выводятся borderless-полями `CTkEntry` с прозрачным фоном
+        и `border_width=0`: они выглядят как подписи, но позволяют
+        выделить текст мышью и скопировать его через `Ctrl+C`.
+        Заполнение выполняется в `_fill_passport`, после чего поле
+        переводится в режим `readonly`.
+        """
         card = self._card("Паспорт устройства")
-        self._passport_labels: dict[str, ctk.CTkLabel] = {}
+        self._passport_entries: dict[str, ctk.CTkEntry] = {}
+        for value_column in (1, 3):
+            card.grid_columnconfigure(value_column, weight=1)
         fields = (
             ("model", "Модель"),
             ("serial", "Серийный номер"),
@@ -396,23 +411,23 @@ class PrinterCardDialog(ctk.CTkToplevel):
                 font=("Segoe UI", 11),
                 text_color=theme.TEXT_MUTED,
             ).grid(row=row, column=column, sticky="w", padx=(14, 6), pady=3)
-            label = ctk.CTkLabel(
+            entry = ctk.CTkEntry(
                 card,
-                text=NO_VALUE,
-                anchor="w",
-                justify="left",
-                font=("Segoe UI", 11),
+                width=180,
+                height=24,
+                fg_color="transparent",
+                border_width=0,
                 text_color=theme.TEXT_PRIMARY,
-                wraplength=320,
+                font=("Segoe UI", 11),
             )
-            label.grid(
+            entry.grid(
                 row=row,
                 column=column + 1,
-                sticky="w",
+                sticky="ew",
                 padx=(0, 14),
                 pady=3,
             )
-            self._passport_labels[key] = label
+            self._passport_entries[key] = entry
 
     def _build_consumables(self) -> None:
         """Создать блок расходных материалов с полосами уровней."""
@@ -608,7 +623,19 @@ class PrinterCardDialog(ctk.CTkToplevel):
         self._maintenance_button.pack(side="left", padx=(8, 0))
 
     def _build_actions(self, footer: ctk.CTkFrame) -> None:
-        """Создать кнопки действий: EWS, печать сервисного листа и HTML."""
+        """Создать кнопки действий: удаление, EWS, печать и HTML-паспорт."""
+        self._delete_button = ctk.CTkButton(
+            footer,
+            text="Удалить устройство",
+            width=180,
+            fg_color=theme.DANGER,
+            hover_color=theme.BORDER,
+            text_color=theme.ON_ACCENT,
+            command=self._delete_device,
+        )
+        self._delete_button.pack(side="right", padx=(0, 8))
+        if self._device_key is None:
+            self._delete_button.configure(state="disabled")
         ctk.CTkButton(
             footer,
             text="Сохранить паспорт (HTML)",
@@ -731,8 +758,22 @@ class PrinterCardDialog(ctk.CTkToplevel):
             "phone": _text(office.phone if office else None),
             "firmware": self._firmware(),
         }
-        for key, label in self._passport_labels.items():
-            label.configure(text=values.get(key, NO_VALUE))
+        for key, entry in self._passport_entries.items():
+            self._set_passport_value(entry, values.get(key, NO_VALUE))
+
+    @staticmethod
+    def _set_passport_value(entry: ctk.CTkEntry, value: str) -> None:
+        """Записать значение в поле паспорта и вернуть режим `readonly`.
+
+        Поле временно переводится в `normal`, потому что в состоянии
+        `readonly` tkinter игнорирует ввод; затем оно снова становится
+        `readonly` — значение нельзя изменить с клавиатуры, но можно
+        выделить мышью и скопировать через `Ctrl+C`.
+        """
+        entry.configure(state="normal")
+        entry.delete(0, "end")
+        entry.insert(0, value)
+        entry.configure(state="readonly")
 
     def _fill_consumables(self) -> None:
         """Перерисовать полосы уровней расходных материалов из снимка."""
@@ -933,6 +974,60 @@ class PrinterCardDialog(ctk.CTkToplevel):
         if self._on_changed is not None:
             self._on_changed()
 
+    def _delete_device(self) -> None:
+        """Удалить устройство из базы после подтверждения и закрыть карточку.
+
+        Удаление выполняется `storage.db.delete_device` (строки `devices`,
+        `snapshots` и `device_events`), затем вызывается родительский
+        обратный вызов `on_changed` — главное окно перечитывает реестр,
+        аналитику и KPI-счётчики. Событие пишется в журнал сканирования,
+        после чего карточка закрывается.
+        """
+        if self._device_key is None:
+            self._set_status(
+                "Удаление доступно только для устройств из базы", error=True
+            )
+            return
+
+        label = self._model_text()
+        address = str(self._device.get("last_ip") or "").strip() or self._ip
+        if address:
+            label = f"{label} ({address})"
+        confirmed = messagebox.askyesno(
+            "Удаление устройства",
+            f"Удалить «{label}» из базы?\n\n"
+            "Вместе с аппаратом удаляются его снимки и журнал ошибок. "
+            "Действие необратимо.",
+            parent=self,
+        )
+        if not confirmed:
+            return
+
+        try:
+            deleted = delete_device(self._device_key)
+        except (OSError, sqlite3.Error) as exc:
+            self._set_status(f"Удаление: {exc}", error=True)
+            return
+        if not deleted:
+            self._set_status("Устройство не найдено в базе", error=True)
+            return
+
+        self._log_action(f"Удалено устройство: {label}")
+        if self._on_changed is not None:
+            self._on_changed()
+        self.destroy()
+
+    def _log_action(self, text: str) -> None:
+        """Дописать строку в журнал сканирования главного окна приложения.
+
+        Карточка открывается из окна `PrintDoctorApp` (`master`), которое
+        ведёт общий журнал; если у родителя метода `log_line` нет, запись
+        просто пропускается.
+        """
+        log = getattr(self.master, "log_line", None)
+        if callable(log):
+            log(text)
+
     def _open_ews(self) -> None:
         """Открыть веб-интерфейс (EWS) аппарата в браузере."""
         if not self._ip:
@@ -997,7 +1092,7 @@ class PrinterCardDialog(ctk.CTkToplevel):
         """Собрать строки HTML-таблицы паспорта по подписям карточки."""
         rows: list[str] = []
         for key, title in _PASSPORT_HTML_FIELDS:
-            value = self._passport_labels[key].cget("text")
+            value = self._passport_entries[key].get()
             rows.append(
                 f"<tr><th>{html.escape(title)}</th>"
                 f"<td>{html.escape(str(value))}</td></tr>"
