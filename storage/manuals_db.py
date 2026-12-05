@@ -39,8 +39,8 @@
 
 Функция `build_ai_diagnostic_prompt` собирает готовый к копированию
 русский инженерный промпт для внешних LLM (ChatGPT, DeepSeek, Gemini):
-точная модель, общий пробег, износ печки, код и частота ошибки, краткие
-выдержки из локального индекса и требования выдать пошаговый план
+точная модель, общий пробег (счётчик с завода), код и частота ошибки,
+краткие выдержки из локального индекса и требования выдать пошаговый план
 проверки датчиков с парт-номерами запчастей для 220 V.
 
 Все операции потокобезопасны: доступ к индексу сериализуется модульной
@@ -145,8 +145,9 @@ _PROMPT_TASKS: tuple[str, ...] = (
         "220 V / 50 Hz и отметь узлы, которые меняются только в сборе."
     ),
     (
-        "4. Учти общий пробег и износ печки: если ресурс узла выработан, "
-        "предложи замену вместо регулировки."
+        "4. Учти «Общий пробег (счётчик с завода)» при оценке износа "
+        "роликов, печки и узлов сканера: если счётчик близок к "
+        "заявленному ресурсу узла, предложи замену вместо регулировки."
     ),
     (
         "5. Отдельно перечисли действия, которые могут повредить аппарат, "
@@ -1081,11 +1082,11 @@ def build_ai_diagnostic_prompt(
 
     `device_info` — строка устройства из `storage.db` (или снимок стенда):
     используются `model`, `last_ip`, `serial_number`, `last_office_code`,
-    `last_status`, `last_page_count`, `fuser_reset_pages`, `fuser_limit`,
-    `last_toner_black`, `notes` и необязательные ключи статистики ошибок
-    `error_count` / `period_days` / `errors_per_1k`. Пробег с последнего ТО
-    печки и остаток её ресурса считаются здесь же, поэтому в промпт
-    попадает фактический износ узла.
+    `last_page_count`, `last_toner_black`, `notes` и необязательные ключи
+    статистики ошибок `error_count` / `period_days` / `errors_per_1k`.
+    В блок «АППАРАТ» попадает только фактический счётчик страниц с завода
+    (`last_page_count`): виртуальные величины вроде остатка ресурса печки
+    не передаются, чтобы внешняя LLM не приняла их за показания SNMP.
 
     `manual_snippets` — результат `search_manuals` (в промпт попадают
     первые `_MAX_PROMPT_SNIPPETS` выдержек): файл, страница и фрагмент
@@ -1102,17 +1103,6 @@ def build_ai_diagnostic_prompt(
     total_pages = _int_value(
         info, "last_page_count", "total_pages", "page_count"
     )
-    fuser_reset = _int_value(info, "fuser_reset_pages")
-    fuser_limit = _int_value(info, "fuser_limit")
-    fuser_used: int | None = None
-    if total_pages is not None:
-        fuser_used = max(0, total_pages - (fuser_reset or 0))
-
-    fuser_pct: float | None = None
-    if fuser_used is not None and fuser_limit:
-        fuser_pct = round(
-            max(0.0, 100.0 * (1.0 - fuser_used / fuser_limit)), 1
-        )
 
     repeats = _int_value(
         info, "error_count", "error_occurrences", "occurrences", "repeats"
@@ -1171,16 +1161,7 @@ def build_ai_diagnostic_prompt(
             "Офис: "
             f"{_clean_text(_first_value(info, 'last_office_code', 'office_code'))}"
         ),
-        (
-            "Текущий статус: "
-            f"{_clean_text(_first_value(info, 'last_status', 'status'))}"
-        ),
         f"Общий пробег (счётчик с завода): {_pages_text(total_pages)}",
-        f"Пробег с последнего ТО печки: {_pages_text(fuser_used)}",
-        (
-            f"Ресурс печки: {_pages_text(fuser_limit)} "
-            f"(остаток {_percent_text(fuser_pct)})"
-        ),
         (
             "Уровень чёрного тонера: "
             f"{_percent_text(_int_value(info, 'last_toner_black', 'toner_black'))}"
