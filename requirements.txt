@@ -1,0 +1,24 @@
+# requirements.txt
+# Зависимости проекта PrintDoctor (Windows 11, Python 3.12, .venv).
+
+aiohttp==3.14.5
+aiohpprinter==3.7.0
+pysnmp==7.1.34
+pydantic==2.14.4
+
+# Безопасный разбор XML-ответов EWS и SNMP (Bandit B314/B405):
+# defusedxml вместо xml.etree.ElementTree.
+defusedxml==0.7.1
+
+# Импорт XLSX-таблиц локаций: чтение листов Excel через openpyxl.
+openpyxl>=3.1.0
+
+# GUI десктопного приложения (Этап 1.8): тёмная тема, виджеты, ttk.Treeview.
+customtkinter==6.0.0
+
+# Генерация PNG-иконок панели навигации (Этап 2.8): scripts/build_icons.py.
+pillow>=10.0
+
+# Постраничное чтение PDF-сервис-мануалов (Этап 3.0):
+# storage/manuals_db.py индексирует папку manuals/ в SQLite FTS5.
+pypdf>=5.0

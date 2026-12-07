@@ -1,0 +1,40 @@
+# .gitignore
+# --- Виртуальное окружение Python ---
+.venv/
+
+# --- Байткод и кэш Python ---
+__pycache__/
+*.py[cod]
+
+# --- Отчёты диагностики (сохраняются при работе CLI) ---
+reports/
+
+# --- PDF сервис-мануалов: в репозитории хранится только README ---
+data/manuals/*.pdf
+!data/manuals/README.md
+
+# --- Папка сервис-мануалов Этапа 3.0 (APP_DIR / "manuals") ---
+# Индексируется локально в data/manuals.db и в дистрибутив не попадает.
+manuals/
+
+# --- Реестр офисов и результаты опроса (создаются локально) ---
+data/offices.csv
+data/offices.tsv
+data/printers.json
+data/printdoctor.db
+
+# --- База данных парка принтеров SQLite (создаётся локально) ---
+data/*.db
+data/*.db-wal
+data/*.db-shm
+
+# --- Пользовательские настройки приложения (правятся в окне «Настройки») ---
+data/user_settings.json
+
+# --- Самообучающийся реестр нормативов моделей (создаётся из config/seed) ---
+# В Git хранится только seed-файл config/default_model_specs.json.
+data/model_specs.json
+
+# --- Артефакты сборки PyInstaller (PrintDoctor.spec) ---
+build/
+dist/
