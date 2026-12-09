@@ -27,10 +27,12 @@ import threading
 from pathlib import Path
 from typing import Any
 
-from config.settings import APP_DIR, DEFAULT_MODEL_SPECS_FILE
+from config.settings import DEFAULT_MODEL_SPECS_FILE, WORK_DIR
 
 # Каталог локальных данных приложения (реестр нормативов создаётся здесь).
-DATA_DIR: Path = APP_DIR / "data"
+# Каталог берётся из `WORK_DIR`: при защищённой от записи папке программы
+# файл попадает в профиль пользователя `%LOCALAPPDATA%\PrintDoctor`.
+DATA_DIR: Path = WORK_DIR / "data"
 
 # Встроенный seed-файл с нормативами распространённых моделей HP.
 # Файл только читается, поэтому в сборке PyInstaller берётся из
@@ -38,8 +40,8 @@ DATA_DIR: Path = APP_DIR / "data"
 DEFAULT_MODEL_SPECS_PATH: Path = DEFAULT_MODEL_SPECS_FILE
 
 # Самообучающийся реестр нормативов (локальный файл, не отслеживается Git).
-# Приложение дописывает в него новые модели, поэтому файл лежит рядом с
-# приложением в `APP_DIR`.
+# Приложение дописывает в него новые модели, поэтому файл лежит в рабочем
+# каталоге данных (`WORK_DIR`).
 MODEL_SPECS_PATH: Path = DATA_DIR / "model_specs.json"
 
 # Нормативы уровней техники: tier → (tier, rec_monthly_pages, fuser_limit).

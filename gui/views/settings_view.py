@@ -21,7 +21,10 @@
   **«Очищать таблицу перед новым сканом»** (`auto_clear_scan_table`),
   которым управляется таблица результатов `ScannerView`;
 * кнопка импорта `offices.csv` (копирует выбранный файл в каталог
-  данных и перечитывает реестр офисов);
+  данных и перечитывает реестр офисов); в той же строке кнопок карточки
+  **«Открыть папку с данными»** и **«Открыть папку отчётов»** открывают в
+  проводнике Windows каталог активной базы принтеров и текущий каталог
+  отчётов (`os.startfile`), создавая папку при необходимости;
 * блок **«База Service Manuals»** — количество проиндексированных PDF и
   страниц (`storage.manuals_db.get_manuals_stats`), редактируемые пути к
   папке PDF-мануалов и файлу индекса SQLite FTS5 с кнопками «Обзор...»
@@ -46,7 +49,7 @@ from typing import TYPE_CHECKING, Any
 
 import customtkinter as ctk
 
-from config.settings import APP_NAME, APP_VERSION
+from config.settings import APP_NAME, APP_VERSION, REPORTS_DIR
 from config.user_settings import (
     THEME_DARK,
     THEME_LABELS,
@@ -213,6 +216,13 @@ class SettingsView(ctk.CTkFrame):
         — `askopenfilename` с фильтром CSV/Excel. Поля остаются
         `readonly`: путь меняется только через диалог, а сохраняется
         кнопкой «Сохранить настройки».
+
+        В нижней строке кнопок рядом с «Настройка сетей и реестра» и
+        «Импортировать offices.csv» добавлены **«Открыть папку с
+        данными»** и **«Открыть папку отчётов»**: они открывают в
+        проводнике каталог активной базы и текущий каталог отчётов, в том
+        числе когда данные лежат в профиле пользователя
+        (`%LOCALAPPDATA%\\PrintDoctor`), а не рядом с `.exe`.
         """
         card = self._card(1, "Данные приложения")
         rows = (
@@ -288,6 +298,26 @@ class SettingsView(ctk.CTkFrame):
             hover_color=theme.BORDER,
             text_color=theme.TEXT_PRIMARY,
             command=self._import_offices,
+        ).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(
+            actions,
+            text="Открыть папку с данными",
+            width=210,
+            height=_ENTRY_HEIGHT,
+            fg_color=theme.SURFACE_ALT,
+            hover_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._open_data_dir,
+        ).pack(side="left", padx=(8, 0))
+        ctk.CTkButton(
+            actions,
+            text="Открыть папку отчётов",
+            width=200,
+            height=_ENTRY_HEIGHT,
+            fg_color=theme.SURFACE_ALT,
+            hover_color=theme.BORDER,
+            text_color=theme.TEXT_PRIMARY,
+            command=self._open_reports_dir,
         ).pack(side="left", padx=(8, 0))
 
     def _build_manuals_card(self) -> None:
@@ -1090,6 +1120,64 @@ class SettingsView(ctk.CTkFrame):
 
         self._set_status(f"Реестр офисов импортирован: {current}")
         self._app.on_offices_reloaded()
+
+    def _data_dir_path(self) -> Path:
+        """Вернуть каталог данных: папку активной базы принтеров.
+
+        Путь берётся из поля «База принтеров (SQLite)», поэтому кнопка
+        «Открыть папку с данными» открывает именно ту папку, где лежит
+        `printdoctor.db`: в портативном режиме это `data\\` рядом с
+        `.exe`, при защищённой от записи папке программы —
+        `%LOCALAPPDATA%\\PrintDoctor\\data`.
+        """
+        db_path = self._var_text("db_path") or self._settings.db_path
+        return Path(db_path).parent
+
+    def _reports_dir_path(self) -> Path:
+        """Вернуть каталог отчётов из поля карточки или из настроек."""
+        reports_dir = (
+            self._var_text("reports_dir") or self._settings.reports_dir
+        )
+        return Path(reports_dir or REPORTS_DIR)
+
+    def _open_data_dir(self) -> None:
+        """Открыть папку с данными приложения в проводнике Windows."""
+        self._open_directory(self._data_dir_path())
+
+    def _open_reports_dir(self) -> None:
+        """Открыть папку отчётов и сводок в проводнике Windows."""
+        self._open_directory(self._reports_dir_path())
+
+    def _open_directory(self, directory: Path) -> None:
+        """Создать каталог при необходимости и открыть его в проводнике.
+
+        Папка создаётся до открытия (`mkdir(parents=True,
+        exist_ok=True)`): в резервном режиме `reports/` может быть ещё
+        пустой. Открытие выполняется `os.startfile`, поэтому на других
+        платформах кнопка сообщает об ограничении, а ошибка создания
+        папки или запуска проводника (`OSError`) показывается в нижней
+        строке страницы.
+        """
+        try:
+            directory.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            self._set_status(
+                f"Не удалось создать папку {directory}: {exc}", error=True
+            )
+            return
+
+        opener = getattr(os, "startfile", None)
+        if opener is None:
+            self._set_status(
+                "Открытие папок доступно только в Windows", error=True
+            )
+            return
+        try:
+            opener(str(directory))
+        except OSError as exc:
+            self._set_status(f"Не удалось открыть папку: {exc}", error=True)
+            return
+        self._set_status(f"Открыта папка: {directory}")
 
     def _set_status(self, text: str, error: bool = False) -> None:
         """Показать результат сохранения настроек или импорта файла."""

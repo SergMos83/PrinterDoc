@@ -55,6 +55,8 @@ from config.settings import (
     APP_LOGO_FILE,
     APP_NAME,
     DB_FILE_PATH,
+    IS_FALLBACK_WORK_DIR,
+    WORK_DIR,
 )
 from config.user_settings import (
     UserSettings,
@@ -277,6 +279,7 @@ class PrintDoctorApp(ctk.CTk):
             return
 
         self._build_layout()
+        self._log_work_dir()
         self.bind_all("<Control-KeyPress>", self._on_ctrl_keypress)
         self._start_async_loop()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -296,6 +299,22 @@ class PrintDoctorApp(ctk.CTk):
             self.iconbitmap(str(APP_ICON_FILE))
         except (OSError, TclError):
             return
+
+    def _log_work_dir(self) -> None:
+        """Сообщить в «Журнал событий» о резервном рабочем каталоге.
+
+        Когда каталог программы защищён от записи (архив распакован в
+        `C:\\Program Files (x86)` или на диск только для чтения),
+        `config.settings` переносит базу, настройки, отчёты и мануалы в
+        профиль пользователя. Строка в журнале объясняет инженеру, где
+        искать рабочие файлы, поэтому путь не приходится угадывать.
+        """
+        if not IS_FALLBACK_WORK_DIR:
+            return
+        self.log_line(
+            "Папка программы защищена от записи — рабочие данные "
+            f"сохраняются в профиль пользователя: {WORK_DIR}"
+        )
 
     def _prepare_database(self) -> bool:
         """Открыть базу приложения и вернуть признак успешного старта.
