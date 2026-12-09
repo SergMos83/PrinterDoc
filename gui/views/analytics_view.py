@@ -117,14 +117,18 @@ def _format_count(value: Any) -> str:
 
 
 def _format_delta(value: Any) -> str:
-    """Показать прирост страниц за период со знаком «+»."""
+    """Показать прирост страниц за период со знаком «+».
+
+    Отрицательное значение (замена платы форматтера, сброс счётчика)
+    выводится как `0`: падение пробега в сводке периода не показывается.
+    """
     if value is None or isinstance(value, bool):
         return NO_VALUE
     if not isinstance(value, (int, float)):
         return NO_VALUE
-    delta = int(value)
-    if delta <= 0:
-        return f"{delta:,}".replace(",", " ")
+    delta = max(int(value), 0)
+    if delta == 0:
+        return "0"
     return f"+{delta:,}".replace(",", " ")
 
 

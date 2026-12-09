@@ -775,7 +775,9 @@ def build_printer_mib_snapshot(
         "model": model,
         "status": _status_from_alerts(alerts, supplies),
         "toner": toner,
-        "page_count": int(page_count or 0),
+        # Отсутствующий `prtMarkerLifeCount` отдаётся как `None`, а не `0`:
+        # в базе такое показание не должно обнулять известный пробег.
+        "page_count": page_count if page_count else None,
         "device_info": {
             "serial_number": serial_number,
             "product_number": None,

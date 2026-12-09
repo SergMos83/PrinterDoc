@@ -427,7 +427,9 @@ def _sws_snapshot(index: dict[str, list[str]]) -> dict[str, Any] | None:
         "model": model,
         "status": status,
         "toner": toner,
-        "page_count": int(total_pages) if total_pages is not None else 0,
+        # Отсутствующий счётчик страниц отдаётся как `None`, а не `0`:
+        # в базе такое показание не должно обнулять известный пробег.
+        "page_count": int(total_pages) if total_pages else None,
         "device_info": {
             "serial_number": serial_number,
             "product_number": None,

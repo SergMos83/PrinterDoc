@@ -714,7 +714,9 @@ async def get_hp_snapshot(
         затем из тегов MakeAndModel/ProductName конфигурации)
       - status: str
       - toner: dict
-      - page_count: int
+      - page_count: int | None (только положительное показание; `None`,
+        когда тег/OID счётчика страниц не пришёл — глубокий сон, закрытый
+        EWS, — чтобы в базе не обнулялся ранее известный пробег)
       - device_info: dict[str, str | None] (serial_number, product_number,
         firmware, hostname, mac_address; если тегов MAC/hostname нет —
         hostname берётся из mDNS-домена, MAC — из UUID устройства)
@@ -1210,7 +1212,10 @@ async def get_hp_snapshot(
             "model": model,
             "status": status,
             "toner": toner,
-            "page_count": int(page_count),
+            # Счётчик страниц отдаётся только положительным: отсутствующий
+            # тег/OID пробега (глубокий сон, закрытый EWS) даёт `None`, а не
+            # `0`, поэтому ранее известный пробег не обнуляется в базе.
+            "page_count": int(page_count) if page_count else None,
             "device_info": {
                 "serial_number": serial_number,
                 "product_number": product_number,
@@ -1219,7 +1224,7 @@ async def get_hp_snapshot(
                 "mac_address": mac_address,
             },
             "usage": {
-                "total_pages": total_pages,
+                "total_pages": total_pages if total_pages else None,
                 "duplex_sheets": duplex_sheets,
                 "copy_pages": copy_pages,
                 "scan_total": scan_total,

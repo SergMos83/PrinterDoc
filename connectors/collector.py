@@ -109,12 +109,19 @@ def _toner_percent(snapshot: dict[str, Any]) -> int | None:
 
 
 def _page_count(snapshot: dict[str, Any]) -> int | None:
-    """Достать счётчик страниц из снимка или счётчиков использования."""
+    """Достать счётчик страниц из снимка или счётчиков использования.
+
+    Ноль и отрицательные значения означают, что тег/OID пробега не пришёл
+    (глубокий сон, закрытый паролем EWS): возвращается `None`, поэтому в
+    сводке Excel остаётся прочерк, а не ложный нулевой пробег.
+    """
     value = snapshot.get("page_count")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         usage = snapshot.get("usage")
         value = usage.get("total_pages") if isinstance(usage, dict) else None
     if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if int(value) <= 0:
         return None
     return int(value)
 

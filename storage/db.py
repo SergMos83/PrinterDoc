@@ -69,6 +69,19 @@ MAC-адрес → IP (`sn:` / `mac:` / `ip:`). Если аппарат рань
 `YELLOW` (`ВНИМАНИЕ`) — при перегрузе, низком ресурсе печки или тонера и
 замятиях лотка, `GREEN` (`НОРМА`) — когда проблем нет.
 
+Счётчик страниц защищён от обнуления (v1.2.3). Коннекторы отдают `None`,
+когда OID/XML-тег пробега отсутствует, недоступен или аппарат отвечает
+только по TCP 9100 (глубокий сон), поэтому запись `devices.last_page_count`
+не затирается нулём: `_keep_known_page_count` сохраняет прежнее
+положительное значение, если серийный номер не изменился. В историю
+`snapshots` не попадают строки с `page_count <= 0` — неизвестное показание
+пишется как `NULL`. Дельта `+Δ` считается только между двумя валидными
+положительными показаниями (`compute_page_delta`) и не бывает ни
+отрицательной (`-22 606`), ни ложновысокой (`+1 998` после сброса в ноль).
+Одноразовая процедура `_repair_page_count_anomalies` (версия схемы 2)
+восстанавливает последний известный положительный пробег на записях
+аппаратов и обнуляет нулевые точки истории; повторный запуск безопасен.
+
 Все операции потокобезопасны: записи сериализуются модульной блокировкой,
 каждый вызов открывает короткоживущее соединение. `print()` и `input()`
 не используются — модуль ничего не выводит, результаты возвращаются
@@ -192,7 +205,9 @@ _TRAFFIC_OK_TEXT: str = "Проблем не выявлено"
 # Версия схемы базы в `PRAGMA user_version`. Повышается при каждом
 # изменении набора колонок: при совпадении версии `_ensure_schema`
 # возвращается сразу, без повторного создания таблиц и миграций.
-_SCHEMA_VERSION: int = 1
+# Версия 2 (v1.2.3) добавила одноразовую очистку аномальных нулевых
+# показаний счётчика страниц (`_repair_page_count_anomalies`).
+_SCHEMA_VERSION: int = 2
 
 # SQL создания таблиц и индексов (выполняется при каждом открытии базы).
 _SCHEMA_SQL: tuple[str, ...] = (
@@ -259,7 +274,12 @@ _SCHEMA_SQL: tuple[str, ...] = (
     "ON device_events(device_key)",
 )
 
-# Обновление строки устройства при ONLINE-опросе.
+# Обновление строки устройства при ONLINE-опросе. Счётчик страниц
+# обновляется только положительным показанием: вызывающий код
+# (`_keep_known_page_count`) передаёт `None`, если аппарат не отдал пробег,
+# и `COALESCE` сохраняет накопленное значение. Единственное исключение —
+# смена серийного номера (по адресу работает другой аппарат): тогда
+# `last_page_count` записывается из ответа как есть.
 _DEVICE_UPSERT_SQL: str = """
 INSERT INTO devices (
     device_key, serial_number, mac_address, model, product_number, firmware,
@@ -281,9 +301,14 @@ ON CONFLICT(device_key) DO UPDATE SET
     last_status = excluded.last_status,
     last_online_at = excluded.last_online_at,
     missed_scans = 0,
-    last_page_count = COALESCE(
-        excluded.last_page_count, devices.last_page_count
-    ),
+    last_page_count = CASE
+        WHEN excluded.serial_number IS NOT NULL
+            AND devices.serial_number IS NOT NULL
+            AND UPPER(TRIM(excluded.serial_number))
+                <> UPPER(TRIM(devices.serial_number))
+        THEN excluded.last_page_count
+        ELSE COALESCE(excluded.last_page_count, devices.last_page_count)
+    END,
     last_toner_black = COALESCE(
         excluded.last_toner_black, devices.last_toner_black
     ),
@@ -328,6 +353,40 @@ def _int_or_none(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     return int(value)
+
+
+def _positive_int_or_none(value: Any) -> int | None:
+    """Привести значение к положительному целому числу.
+
+    Ноль, отрицательные значения и нечисловые данные означают отсутствие
+    показания счётчика страниц: глубокий сон аппарата (открыт только порт
+    9100), закрытый паролем EWS или отсутствующий OID/XML-тег пробега.
+    Такие значения возвращаются как `None`, чтобы не обнулять накопленный
+    пробег и не создавать аномальных точек истории.
+    """
+    number = _int_or_none(value)
+    if number is None or number <= 0:
+        return None
+    return number
+
+
+def compute_page_delta(previous_pages: Any, current_pages: Any) -> int:
+    """Посчитать безопасную дельту пробега между двумя показаниями.
+
+    Прирост считается только между двумя валидными положительными
+    показаниями счётчика (`previous_pages > 0`). Если предыдущее показание
+    пустое или нулевое (первый валидный опрос после глубокого сна либо
+    пустой строки истории) или текущее показание недоступно, переход даёт
+    `0` — так не появляются ложные всплески `+1 998` после нуля и падения
+    `-22 606` при обнулении счётчика. Если `0 < current_pages <
+    previous_pages` (редкая замена платы форматтера), дельта тоже
+    обнуляется вместо отрицательного числа.
+    """
+    previous = _positive_int_or_none(previous_pages)
+    current = _positive_int_or_none(current_pages)
+    if previous is None or current is None:
+        return 0
+    return max(0, current - previous)
 
 
 def _row_value(row: Any, key: str, fallback: Any = None) -> Any:
@@ -643,6 +702,87 @@ def _rename_legacy_snapshots(connection: sqlite3.Connection) -> None:
     connection.execute("ALTER TABLE snapshots RENAME TO snapshots_legacy")
 
 
+def _repair_page_count_anomalies(connection: sqlite3.Connection) -> int:
+    """Починить историю и записи аппаратов с обнулённым пробегом.
+
+    Процедура идемпотентна: повторный запуск не находит работы и ничего не
+    меняет. Выполняется один раз при миграции схемы до версии 2
+    (`_ensure_schema`), чтобы накопленные ранее «нулевые» записи не
+    продолжали ломать дельту `+Δ`:
+
+    1. строки `snapshots` с `page_count <= 0` (аномальные нулевые точки,
+       записанные после валидного показания) обнуляются в `NULL` — в
+       расчёте дельты они больше не участвуют, а остальная телеметрия
+       опроса остаётся на месте;
+    2. если у аппарата `devices.last_page_count` пуст или равен нулю, а в
+       истории снимков либо в журнале `device_events` есть положительный
+       пробег, восстанавливается последнее известное положительное
+       значение `total_pages` — счётчик парка не остаётся нулевым.
+
+    Возвращает число восстановленных записей аппаратов.
+    """
+    connection.execute(
+        "UPDATE snapshots SET page_count = NULL "
+        "WHERE page_count IS NOT NULL AND page_count <= 0"
+    )
+
+    restored: int = 0
+    rows = connection.execute(
+        "SELECT device_key, last_page_count FROM devices"
+    ).fetchall()
+    for row in rows:
+        if _positive_int_or_none(row["last_page_count"]) is not None:
+            continue
+        device_key = str(row["device_key"])
+        # Последнее валидное показание истории снимков.
+        snapshot = connection.execute(
+            "SELECT page_count FROM snapshots WHERE device_key = ? "
+            "AND page_count > 0 ORDER BY id DESC LIMIT 1",
+            (device_key,),
+        ).fetchone()
+        pages = (
+            _positive_int_or_none(snapshot["page_count"])
+            if snapshot is not None
+            else None
+        )
+        if pages is None:
+            # Резерв — максимальный пробег из журнала ошибок: счётчик на
+            # момент ошибки не меньше фактического пробега аппарата.
+            event = connection.execute(
+                "SELECT MAX(event_page_count) AS pages FROM device_events "
+                "WHERE device_key = ? AND event_page_count > 0",
+                (device_key,),
+            ).fetchone()
+            pages = (
+                _positive_int_or_none(event["pages"])
+                if event is not None
+                else None
+            )
+        if pages is None:
+            continue
+        connection.execute(
+            "UPDATE devices SET last_page_count = ? WHERE device_key = ?",
+            (pages, device_key),
+        )
+        restored += 1
+    return restored
+
+
+def repair_page_count_anomalies(db_path: Path | None = None) -> int:
+    """Восстановить пробег аппаратов и вычистить нулевые точки истории.
+
+    Публичная обёртка одноразовой миграции
+    `_repair_page_count_anomalies`: вызывается автоматически при
+    инициализации базы версии 2, но может быть запущена повторно вручную
+    (например, после восстановления файла базы из резервной копии) —
+    повторный запуск безопасен. Путь к базе берётся из аргумента либо из
+    пользовательских настроек. Возвращает число восстановленных записей
+    аппаратов.
+    """
+    with _LOCK, _session(resolve_db_path(db_path)) as connection:
+        return _repair_page_count_anomalies(connection)
+
+
 def _ensure_schema(connection: sqlite3.Connection) -> None:
     """Создать таблицы и индексы, при необходимости перенести старую схему.
 
@@ -651,7 +791,9 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
     `CREATE TABLE IF NOT EXISTS`, проверка колонок и перенос старой схемы
     при каждом открытии базы (в том числе в общей папке SMB) не нужны.
     При несовпадении версии выполняется полная инициализация, после чего
-    версия схемы записывается в заголовок файла базы.
+    версия схемы записывается в заголовок файла базы. В версии 2 в
+    медленном пути один раз выполняется очистка аномальных нулевых
+    показаний счётчика страниц (`_repair_page_count_anomalies`).
     """
     version = int(
         connection.execute("PRAGMA user_version").fetchone()[0] or 0
@@ -664,6 +806,11 @@ def _ensure_schema(connection: sqlite3.Connection) -> None:
         connection.execute(statement)
     _migrate_devices_columns(connection)
     _import_legacy_snapshots(connection)
+    # Одноразовая очистка аномальных нулевых показаний счётчика страниц
+    # (v1.2.3): восстановление пробега на записях аппаратов и удаление
+    # нулевых точек истории, из-за которых дельта давала `-22 606` и
+    # ложные всплески `+1 998`.
+    _repair_page_count_anomalies(connection)
     connection.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
@@ -746,7 +893,7 @@ def _import_legacy_snapshots(connection: sqlite3.Connection) -> None:
         scanned_at = _text_or_none(row["timestamp"]) or _now_iso()
         office_code = _text_or_none(row["office_code"])
         model = _text_or_none(row["model"])
-        page_count = _int_or_none(row["page_count"])
+        page_count = _positive_int_or_none(row["page_count"])
         toner_black = _int_or_none(row["toner_black"])
 
         connection.execute(
@@ -847,7 +994,10 @@ def _snapshot_payload(data: dict[str, Any] | None) -> dict[str, Any]:
     """Извлечь из снимка состояния поля для `devices` и `snapshots`.
 
     Пустые и отсутствующие значения приводятся к `None`, поэтому в базе
-    не появляются строки-заглушки и нулевые MAC-адреса.
+    не появляются строки-заглушки и нулевые MAC-адреса. Счётчик страниц
+    берётся только положительным (`_snapshot_page_count`): ноль от
+    глубокого сна или закрытого EWS не попадает ни в `devices`, ни в
+    историю `snapshots`.
     """
     snapshot = data or {}
     device_info = snapshot.get("device_info")
@@ -864,7 +1014,7 @@ def _snapshot_payload(data: dict[str, Any] | None) -> dict[str, Any]:
         "product_number": _text_or_none(info.get("product_number")),
         "firmware": _text_or_none(info.get("firmware")),
         "hostname": _text_or_none(info.get("hostname")),
-        "page_count": _int_or_none(snapshot.get("page_count")),
+        "page_count": _snapshot_page_count(snapshot),
         "duplex_sheets": _int_or_none(counters.get("duplex_sheets")),
         "copy_pages": _int_or_none(counters.get("copy_pages")),
         "scan_total": _int_or_none(counters.get("scan_total")),
@@ -874,13 +1024,19 @@ def _snapshot_payload(data: dict[str, Any] | None) -> dict[str, Any]:
 
 
 def _snapshot_page_count(snapshot: dict[str, Any]) -> int | None:
-    """Достать счётчик страниц из снимка напрямую или из `usage.total_pages`."""
-    page_count = _int_or_none(snapshot.get("page_count"))
+    """Достать счётчик страниц из снимка напрямую или из `usage.total_pages`.
+
+    Возвращается только положительное показание: ноль и отрицательные
+    значения означают, что тег/OID пробега не пришёл (глубокий сон,
+    закрытый EWS), и трактуются как отсутствие данных (`None`), а не как
+    реальный пробег аппарата.
+    """
+    page_count = _positive_int_or_none(snapshot.get("page_count"))
     if page_count is not None:
         return page_count
     usage = snapshot.get("usage")
     if isinstance(usage, dict):
-        return _int_or_none(usage.get("total_pages"))
+        return _positive_int_or_none(usage.get("total_pages"))
     return None
 
 
@@ -1018,7 +1174,9 @@ def _migrate_device_key(
     connection.execute(
         "UPDATE devices SET "
         "mac_address = COALESCE(mac_address, ?), "
-        "last_page_count = COALESCE(last_page_count, ?), "
+        "last_page_count = CASE "
+        "WHEN COALESCE(last_page_count, 0) > 0 THEN last_page_count "
+        "ELSE COALESCE(?, last_page_count) END, "
         "last_toner_black = COALESCE(last_toner_black, ?), "
         "last_jams_total = COALESCE(last_jams_total, ?), "
         "notes = CASE WHEN TRIM(notes) = '' "
@@ -1042,6 +1200,40 @@ def _migrate_device_key(
     )
 
 
+def _keep_known_page_count(
+    previous: sqlite3.Row | None,
+    serial_number: str | None,
+    page_count: int | None,
+) -> int | None:
+    """Не затирать известный положительный пробег пустым или нулевым ответом.
+
+    Глубокий сон (открыт только порт 9100), закрытый паролем EWS и
+    отсутствующий тег/OID счётчика дают `None`: такое значение не должно
+    обнулять ранее накопленный `devices.last_page_count` (`22 606` → `0`).
+    Сохранённое положительное показание возвращается вместо пустого, если
+    серийный номер аппарата не изменился. Смена S/N означает, что по этому
+    адресу или MAC работает другой аппарат — тогда пробег записывается как
+    есть (в том числе `None`), иначе новый аппарат унаследовал бы чужой
+    счётчик.
+    """
+    valid_pages = _positive_int_or_none(page_count)
+    if valid_pages is not None:
+        return valid_pages
+    if previous is None:
+        return None
+    stored_pages = _positive_int_or_none(previous["last_page_count"])
+    if stored_pages is None:
+        return None
+    previous_serial = _text_or_none(previous["serial_number"])
+    if (
+        serial_number is not None
+        and previous_serial is not None
+        and serial_number.upper() != previous_serial.upper()
+    ):
+        return None
+    return stored_pages
+
+
 def _save_online_result(
     connection: sqlite3.Connection,
     ip: str,
@@ -1059,6 +1251,13 @@ def _save_online_result(
     оба значения) фиксируется в `summary.relocated_devices`. Количество
     новых для аппарата событий сохраняется в `devices.last_new_events`,
     чтобы окно «База принтеров» показывало дельту последнего опроса.
+
+    Счётчик страниц защищён от обнуления: пустое или нулевое показание
+    (глубокий сон по TCP 9100, закрытый EWS) не затирает известный
+    положительный `devices.last_page_count` (`_keep_known_page_count`), а в
+    `snapshots` пишется только положительное показание — неизвестное
+    остаётся `NULL`, поэтому дельта `+Δ` считается между двумя валидными
+    точками (`compute_page_delta`).
     """
     payload = _snapshot_payload(data)
     device_key = resolve_device_key(
@@ -1078,8 +1277,8 @@ def _save_online_result(
             )
 
     previous = connection.execute(
-        "SELECT last_office_code, is_supported FROM devices "
-        "WHERE device_key = ?",
+        "SELECT last_office_code, is_supported, serial_number, "
+        "last_page_count FROM devices WHERE device_key = ?",
         (device_key,),
     ).fetchone()
     if previous is not None and office_code is not None:
@@ -1090,6 +1289,13 @@ def _save_online_result(
             and device_key not in summary.relocated_devices
         ):
             summary.relocated_devices.append(device_key)
+
+    # Счётчик страниц, записываемый в `devices`: пустой или нулевой ответ
+    # (глубокий сон, закрытый EWS) не затирает известный положительный
+    # пробег, пока серийный номер аппарата не изменился.
+    page_count = _keep_known_page_count(
+        previous, serial_number, payload["page_count"]
+    )
 
     connection.execute(
         _DEVICE_UPSERT_SQL,
@@ -1105,7 +1311,7 @@ def _save_online_result(
             ip,
             STATUS_ONLINE,
             now,
-            payload["page_count"],
+            page_count,
             payload["toner_black"],
             payload["jams_total"],
             _supported_flag(previous, payload["model"], data),
@@ -1114,6 +1320,10 @@ def _save_online_result(
         ),
     )
 
+    # В историю `snapshots` пишется только фактически полученное показание:
+    # `payload["page_count"]` уже отфильтрован (`> 0`), поэтому строк с
+    # `page_count <= 0` не появляется, а неизвестный счётчик сохраняется
+    # как `NULL` — остальная телеметрия опроса при этом не теряется.
     connection.execute(
         "INSERT INTO snapshots ("
         "device_key, office_code, ip, scanned_at, page_count, duplex_sheets, "
@@ -1172,6 +1382,11 @@ def init_db(db_path: Path | None = None) -> None:
     миграции выполняется очистка не-принтеров
     (`purge_non_printer_devices`): IP-камеры и видеорегистраторы, попавшие
     в базу раньше, удаляются вместе с историей.
+
+    При переходе схемы на версию 2 (v1.2.3) здесь же один раз выполняется
+    `_repair_page_count_anomalies`: восстанавливается последний известный
+    положительный пробег аппаратов, обнулённый глубоким сном, и чинятся
+    нулевые точки истории (`snapshots.page_count`, `0` → `NULL`).
     """
     with _LOCK, _session(resolve_db_path(db_path)) as connection:
         _purge_non_printer_devices(connection)
@@ -1200,6 +1415,11 @@ def save_scan_results(
     включён флажок «Показать архив». Снимки для оффлайн-аппаратов не
     пишутся. Успешный ONLINE-опрос всегда сбрасывает `missed_scans` и
     `is_archived`, поэтому вернувшийся в сеть аппарат разархивируется сам.
+
+    Счётчик страниц сохраняется только положительным: пустое или нулевое
+    показание (глубокий сон по TCP 9100, закрытый паролем EWS) не затирает
+    известный `devices.last_page_count` и не попадает в историю
+    `snapshots` нулём (`_keep_known_page_count`).
     """
     summary = DbSaveSummary()
     online_keys: set[str] = set()
@@ -1260,28 +1480,44 @@ def save_scan_results(
 
 
 def _page_deltas(connection: sqlite3.Connection) -> dict[str, int | None]:
-    """Посчитать Δ пробега по двум последним снимкам каждого устройства.
+    """Посчитать Δ пробега по двум последним валидным снимкам устройства.
 
-    Для каждого `device_key` берутся два последних снимка (по порядку
-    вставки): дельта равна разнице их `page_count`. Если снимков меньше
-    двух или хотя бы у одного не заполнен счётчик страниц, значение
-    остаётся `None` — для аппарата без истории дельта не вычисляется.
+    Для каждого `device_key` берутся два последних по порядку вставки
+    снимка с положительным `page_count`: строки с `NULL` и `0` (глубокий
+    сон, отсутствующий тег счётчика, старые аномальные точки) в расчёт не
+    попадают, поэтому сброс счётчика в ноль не даёт падения `-22 606`, а
+    следующий за ним опрос — ложного всплеска `+1 998`. Дельта считается
+    функцией `compute_page_delta` и не бывает отрицательной. Если валидных
+    показаний два и больше, прирост считается между ними; единственное
+    валидное показание в истории из нескольких строк (первый опрос после
+    пустой точки) даёт `0` — переход от неизвестного значения не является
+    приростом. Для аппарата с одной-единственной строкой истории значение
+    остаётся `None`: дельта не вычисляется.
     """
     rows = connection.execute(
         "SELECT device_key, page_count FROM snapshots "
         "ORDER BY device_key, id DESC"
     ).fetchall()
 
-    latest: dict[str, list[int | None]] = {}
+    readings: dict[str, list[int]] = {}
+    totals: dict[str, int] = {}
     for row in rows:
-        counts = latest.setdefault(str(row["device_key"]), [])
+        device_key = str(row["device_key"])
+        totals[device_key] = totals.get(device_key, 0) + 1
+        page_count = _positive_int_or_none(row["page_count"])
+        if page_count is None:
+            continue
+        counts = readings.setdefault(device_key, [])
         if len(counts) < 2:
-            counts.append(_int_or_none(row["page_count"]))
+            counts.append(page_count)
 
     deltas: dict[str, int | None] = {}
-    for device_key, counts in latest.items():
-        if len(counts) == 2 and counts[0] is not None and counts[1] is not None:
-            deltas[device_key] = counts[0] - counts[1]
+    for device_key, total in totals.items():
+        counts = readings.get(device_key) or []
+        if len(counts) >= 2:
+            deltas[device_key] = compute_page_delta(counts[1], counts[0])
+        elif counts and total >= 2:
+            deltas[device_key] = 0
         else:
             deltas[device_key] = None
     return deltas
@@ -1589,9 +1825,12 @@ def get_period_analytics(
     `period_days`) — они выводятся в колонках «Нагрузка / Ротация» окна
     «История и Дельта».
 
-    Дельта пробега не бывает отрицательной: при сбросе счётчиков аппарата
-    (замена платы, сброс прошивки) она обнуляется через
-    `max(0, end_pages - start_pages)`. Если `devices.last_page_count` пуст
+    Дельта пробега считается только между двумя валидными положительными
+    показаниями (`compute_page_delta`) и не бывает ни отрицательной (замена
+    платы форматтера, сброс прошивки), ни ложновысокой: нулевые и пустые
+    точки истории (глубокий сон, отсутствующий тег счётчика) из расчёта
+    исключаются, поэтому первый опрос после сброса в ноль даёт `0`, а не
+    `+1 998`. Если `devices.last_page_count` пуст
     или равен нулю, общий пробег для метрик нагрузки и ресурса печки
     берётся как максимум `event_page_count` из `device_events` — так же,
     как в `list_devices`.
@@ -1636,18 +1875,30 @@ def get_period_analytics(
         end_row = rows[-1]
         start_pages = _int_or_none(start_row["page_count"])
         end_pages = _int_or_none(end_row["page_count"])
+        # Валидные показания периода: нулевые и пустые точки истории
+        # (глубокий сон, отсутствующий тег счётчика) игнорируются, иначе
+        # первый опрос после сброса давал бы ложный всплеск `+1 998`.
+        valid_pages = [
+            value
+            for value in (_int_or_none(row["page_count"]) for row in rows)
+            if value is not None and value > 0
+        ]
         page_delta: int | None
         if len(rows) < 2:
             page_delta = (
                 None
                 if previous_only
-                else (0 if start_pages is not None else None)
+                else (0 if valid_pages else None)
             )
-        elif start_pages is not None and end_pages is not None:
-            # Счётчики аппарата могли сброситься (замена платы, сброс
-            # прошивки): отрицательный прирост не показывается, дельта
-            # обнуляется и в метрику плотности ошибок не попадает.
-            page_delta = max(0, end_pages - start_pages)
+        elif len(valid_pages) >= 2:
+            # Дельта считается только между двумя валидными
+            # положительными показаниями и не бывает отрицательной
+            # (замена платы форматтера, сброс прошивки).
+            page_delta = compute_page_delta(valid_pages[0], valid_pages[-1])
+        elif valid_pages:
+            # За период получено единственное валидное показание: прирост
+            # посчитать не с чем, поэтому переход считается нулевым.
+            page_delta = 0
         else:
             page_delta = None
 
@@ -1962,9 +2213,11 @@ def list_devices(
     словарём с колонками таблицы `devices` (включая `is_supported` —
     признак полной поддержки модели парсером, `notes` — комментарий
     инженера и `is_archived` — автоматический архив). Дополнительно
-    вычисляются ключи `page_delta` (разница пробега двух последних
-    снимков, либо `None`) и `last_new_events` (количество новых ошибок
-    последнего опроса).
+    вычисляются ключи `page_delta` (прирост между двумя последними
+    валидными положительными показаниями счётчика, либо `None`) и
+    `last_new_events` (количество новых ошибок последнего опроса).
+    Нулевые и пустые точки истории в дельте не участвуют, поэтому сброс
+    счётчика не даёт падений `-22 606` и ложных всплесков `+1 998`.
 
     Пустая модель опрошенного аппарата заменяется текстом
     `UNKNOWN_MODEL` («Неизвестная модель»), если у него есть журнал
@@ -2137,7 +2390,8 @@ def record_fuser_maintenance(
         if latest_total_pages is None:
             snapshot = connection.execute(
                 "SELECT page_count FROM snapshots WHERE device_key = ? "
-                "AND page_count IS NOT NULL ORDER BY id DESC LIMIT 1",
+                "AND page_count IS NOT NULL AND page_count > 0 "
+                "ORDER BY id DESC LIMIT 1",
                 (key,),
             ).fetchone()
             if snapshot is not None:
