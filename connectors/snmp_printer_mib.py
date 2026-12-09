@@ -7,8 +7,8 @@
 Canon, Pantum, Xerox, Ricoh, HP и другие принтеры отдают одинаковый набор
 стандартных OID:
 
-* идентификация — `hrDeviceDescr` (`1.3.6.1.2.1.25.3.2.1.3.1`),
-  `sysDescr` (`1.3.6.1.2.1.1.1.0`), `prtGeneralSerialNumber`
+* идентификация — `sysDescr` (`1.3.6.1.2.1.1.1.0`), `hrDeviceDescr`
+  (`1.3.6.1.2.1.25.3.2.1.3.1`), `prtGeneralSerialNumber`
   (`1.3.6.1.2.1.43.5.1.1.17.1`) и `prtMarkerLifeCount`
   (`1.3.6.1.2.1.43.10.2.1.4`);
 * MAC-адрес — таблица `ifPhysAddress` (`1.3.6.1.2.1.2.2.1.6`): берётся
@@ -159,6 +159,13 @@ _SNMP_PLACEHOLDER_MARKERS: tuple[str, ...] = (
     "no more variables",
     "endofmibview",
     "end of mib",
+)
+
+# Признаки служебного описания прошивки в `sysDescr`: такая строка не
+# является названием модели (`HP ETHERNET MULTI-ENVIRONMENT,SN:...`).
+_SERVICE_DESCR_MARKERS: tuple[str, ...] = (
+    "ethernet multi-environment",
+    "jetdirect",
 )
 
 # Колонки таблиц, которые обходятся отдельными WALK-запросами.
@@ -658,6 +665,12 @@ def _status_from_alerts(
 def _model_from_sys_descr(sys_descr: str | None) -> str:
     """Извлечь модель из строки `sysDescr`.
 
+    Локальная копия парсера `connectors.net_scan._parse_snmp_model`:
+    импортировать `net_scan` отсюда нельзя — он сам импортирует
+    `connectors.snmp_printer_mib` (`query_printer_mac`,
+    `PRT_MARKER_LIFE_COUNT_INDEX_OID`), получилась бы циклическая
+    зависимость.
+
     Если строка содержит фрагмент `MODEL:`, берётся значение до ближайшей
     запятой или точки с запятой. Иначе возвращается очищенная строка
     `sysDescr[:100]` — так поступают прошивки Kyocera и Brother, у которых
@@ -674,12 +687,40 @@ def _model_from_sys_descr(sys_descr: str | None) -> str:
     return text[:100].strip()
 
 
+def _looks_like_model(text: str) -> bool:
+    """Проверить, что текст похож на название модели, а не на описание прошивки.
+
+    Названием считается строка с буквенно-цифровым обозначением серии
+    (`M521dn`, `ECOSYS M2040dn`, `B205`) и без служебных маркеров
+    `_SERVICE_DESCR_MARKERS`. Поэтому `HP ETHERNET MULTI-ENVIRONMENT,SN:...`
+    моделью не считается и уступает `hrDeviceDescr`.
+    """
+    value = str(text or "").strip()
+    if not value:
+        return False
+    lowered = value.casefold()
+    if any(marker in lowered for marker in _SERVICE_DESCR_MARKERS):
+        return False
+    return re.search(r"[A-Za-zА-Яа-я]\d{2,}|\d{3,}", value) is not None
+
+
 def _model_from_values(values: Mapping[str, str]) -> str:
-    """Определить модель аппарата: `hrDeviceDescr`, затем `sysDescr`."""
-    model = str(values.get(HR_DEVICE_DESCR_OID) or "").strip()
-    if model:
-        return model
-    return _model_from_sys_descr(values.get(SYS_DESCR_OID))
+    """Определить модель аппарата: `sysDescr`, затем `hrDeviceDescr`.
+
+    Приоритет у `sysDescr` (`1.3.6.1.2.1.1.1.0`): производители пишут в
+    него полное название аппарата (`MODEL: ...` у Kyocera, строка с
+    моделью у Brother, Canon и Xerox). Если `sysDescr` оказался служебным
+    описанием прошивки HP (`HP ETHERNET MULTI-ENVIRONMENT,SN:...`),
+    берётся `hrDeviceDescr` (`1.3.6.1.2.1.25.3.2.1.3.1`) — у HP именно он
+    содержит модель (`HP LaserJet Pro MFP M521dn`).
+    """
+    sys_model = _model_from_sys_descr(values.get(SYS_DESCR_OID))
+    if _looks_like_model(sys_model):
+        return sys_model
+    hr_model = str(values.get(HR_DEVICE_DESCR_OID) or "").strip()
+    if hr_model:
+        return hr_model
+    return sys_model
 
 
 def _page_count_from_values(values: Mapping[str, str]) -> int | None:

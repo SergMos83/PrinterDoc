@@ -12,6 +12,15 @@
 `reports/fleet_summary_ГГГГ-ММ-ДД_ЧЧ-ММ.xlsx` с колонкой «Поддержка»,
 помечающей модели, которые требуют доработки парсера, и колонкой
 «Комментарий» с `devices.notes` из окна «База принтеров».
+
+Снимки, у которых EWS закрыт паролем (`ews_blocked`, HTTP `401`/`403`) или
+остались частичными (нет модели либо счётчика страниц — в том числе ответ
+`200` с HTML-заглушкой вместо LEDM XML), дополняются по SNMP стандартными
+OID Printer-MIB (RFC 3805) через `connectors.snmp_printer_mib`: модель,
+серийный номер, пробег, MAC и уровни тонера/барабана подставляются только
+в пустые поля, поэтому данные EWS имеют приоритет. Если SNMP тоже молчит,
+в снимок попадает явный статус «EWS защищён паролем, SNMP недоступен»
+вместо пустого «неизвестного хоста».
 """
 
 from __future__ import annotations
@@ -37,6 +46,7 @@ from connectors.registry import (
     check_targets_batch,
     expand_office_targets,
 )
+from connectors.snmp_printer_mib import query_printer_mib
 from storage.db import evaluate_model_support, list_devices, save_scan_results
 
 # Прочерк для пустых значений в сводке.
@@ -79,6 +89,16 @@ _BLACK_CONSUMABLE_KEYS: tuple[str, ...] = ("black", "k", "blk")
 # Шаг прерываемой паузы между офисами, секунды.
 _PAUSE_STEP_SECONDS: float = 0.25
 
+# Статусы снимка, у которого телеметрия недоступна. Первый — закрытый
+# паролем EWS (HTTP 401/403) при молчащем SNMP, второй — ответ 200 с
+# HTML-заглушкой вместо LEDM XML (partial snapshot) при молчащем SNMP.
+EWS_PASSWORD_STATUS: str = "EWS защищён паролем, SNMP недоступен"
+EWS_NO_DATA_STATUS: str = "EWS не отдал данные, SNMP недоступен"
+
+# Значение ключа `source` снимка, отмечающее данные, добитые по SNMP:
+# в отчёте и карточке видно происхождение полей, когда EWS их не отдал.
+SNMP_SOURCE: str = "snmp"
+
 # Журнал модуля: сбой одного офиса фиксируется здесь и не прерывает
 # тихий сбор остальных филиалов парка.
 _LOGGER: logging.Logger = logging.getLogger(__name__)
@@ -108,6 +128,20 @@ def _toner_percent(snapshot: dict[str, Any]) -> int | None:
     return None
 
 
+def _positive_int(value: Any) -> int | None:
+    """Привести значение к положительному целому числу.
+
+    Ноль, отрицательные значения, `bool` и нечисловой мусор возвращают
+    `None`: ноль означает отсутствие показания (глубокий сон, закрытый
+    EWS), а не реальный пробег.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if int(value) <= 0:
+        return None
+    return int(value)
+
+
 def _page_count(snapshot: dict[str, Any]) -> int | None:
     """Достать счётчик страниц из снимка или счётчиков использования.
 
@@ -115,15 +149,13 @@ def _page_count(snapshot: dict[str, Any]) -> int | None:
     (глубокий сон, закрытый паролем EWS): возвращается `None`, поэтому в
     сводке Excel остаётся прочерк, а не ложный нулевой пробег.
     """
-    value = snapshot.get("page_count")
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        usage = snapshot.get("usage")
-        value = usage.get("total_pages") if isinstance(usage, dict) else None
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    if int(value) <= 0:
-        return None
-    return int(value)
+    value = _positive_int(snapshot.get("page_count"))
+    if value is not None:
+        return value
+    usage = snapshot.get("usage")
+    if isinstance(usage, dict):
+        return _positive_int(usage.get("total_pages"))
+    return None
 
 
 def _jams_total(snapshot: dict[str, Any]) -> int | None:
@@ -141,6 +173,180 @@ def _serial_number(snapshot: dict[str, Any]) -> str:
     if not isinstance(info, dict):
         return _NO_VALUE
     return _text(info.get("serial_number"))
+
+
+def _blank(value: Any) -> bool:
+    """Проверить, что поле снимка пустое: `None` или пустая строка."""
+    if value is None:
+        return True
+    return not str(value).strip()
+
+
+def _needs_snmp_fallback(snapshot: dict[str, Any]) -> bool:
+    """Проверить признаки, при которых нужен SNMP-фоллбэк.
+
+    Fallback включается, если EWS закрыт паролем (`ews_blocked` — ответ
+    `401`/`403`) либо снимок остался частичным: нет модели или счётчика
+    страниц. Второе условие покрывает и случай «HTTP 200, но вместо LEDM
+    XML пришла HTML-заглушка» (`ews_status=200`).
+    """
+    if snapshot.get("ews_blocked") is True:
+        return True
+    return _blank(snapshot.get("model")) or _page_count(snapshot) is None
+
+
+def _missing_telemetry(snapshot: dict[str, Any]) -> bool:
+    """Проверить, что в снимке нет ни модели, ни счётчика страниц.
+
+    Это признак «неизвестного хоста»: аппарат ответил, но паспорт и
+    телеметрия не пришли ни по EWS, ни по SNMP.
+    """
+    return _blank(snapshot.get("model")) and _page_count(snapshot) is None
+
+
+def _no_data_status(snapshot: dict[str, Any]) -> str:
+    """Выбрать статус для снимка, у которого телеметрии нет совсем.
+
+    Для закрытого паролем EWS (`401`/`403`) возвращается «EWS защищён
+    паролем, SNMP недоступен», для HTML-заглушки вместо LEDM XML —
+    «EWS не отдал данные, SNMP недоступен».
+    """
+    if snapshot.get("ews_blocked") is True:
+        return EWS_PASSWORD_STATUS
+    return EWS_NO_DATA_STATUS
+
+
+async def apply_snmp_fallback(
+    snapshot: dict[str, Any], ip: str
+) -> dict[str, Any]:
+    """Дополнить снимок EWS недостающими полями из Printer-MIB (RFC 3805).
+
+    Вызывается для снимков с признаками `_needs_snmp_fallback` (закрытый
+    паролем EWS `401`/`403` или partial snapshot). Запрос выполняется
+    функцией `connectors.snmp_printer_mib.query_printer_mib`: внутри уже
+    есть каскад SNMPv2c → SNMPv1 и community `public`, поэтому новых
+    сетевых вызовов модуль не добавляет.
+
+    Правило слияния — EWS имеет приоритет: значение из SNMP записывается
+    только в пустое поле снимка (`None`, пустая строка или нулевой
+    пробег). Заполняются `model` (`sysDescr` → `hrDeviceDescr`),
+    `page_count`/`usage.total_pages` (`prtMarkerLifeCount`),
+    `device_info.serial_number` (`prtGeneralSerialNumber`),
+    `device_info.mac_address` (`ifPhysAddress`) и уровни тонера/барабана
+    (`prtMarkerSuppliesTable`) — последние только если таких ключей нет в
+    `toner`. При записи хотя бы одного поля в снимок добавляется
+    `source = "snmp"`, чтобы в отчёте было видно происхождение данных.
+
+    Если SNMP не ответил (порт 161/UDP закрыт, другая community), модель и
+    пробег остаются пустыми, а статус становится явным: «EWS защищён
+    паролем, SNMP недоступен» для закрытого EWS либо «EWS не отдал данные,
+    SNMP недоступен» для HTML-заглушки. Заглушка «Неизвестный принтер» в
+    `model` не подставляется. Флаг `ews_blocked` не сбрасывается: он
+    остаётся в снимке как факт, что EWS был закрыт паролем.
+    """
+    if not isinstance(snapshot, dict) or snapshot.get("error"):
+        return snapshot
+    if not _needs_snmp_fallback(snapshot):
+        return snapshot
+    if "snmp_events" in snapshot:
+        # Коннектор EWS уже опрашивал Printer-MIB (`connectors.ews_hp`) и
+        # сохранил результат в снимке — повторный UDP-запрос дал бы тот же
+        # ответ и только увеличил бы время сбора парка.
+        return snapshot
+
+    mib = await query_printer_mib(ip)
+    if not isinstance(mib, dict) or not mib:
+        if _missing_telemetry(snapshot):
+            snapshot["status"] = _no_data_status(snapshot)
+        return snapshot
+
+    filled = False
+
+    mib_model = str(mib.get("model") or "").strip()
+    if _blank(snapshot.get("model")) and mib_model:
+        snapshot["model"] = mib_model
+        filled = True
+
+    if _page_count(snapshot) is None:
+        mib_pages = _positive_int(mib.get("page_count"))
+        if mib_pages is None:
+            mib_usage = mib.get("usage")
+            if isinstance(mib_usage, dict):
+                mib_pages = _positive_int(mib_usage.get("total_pages"))
+        if mib_pages is not None:
+            snapshot["page_count"] = mib_pages
+            filled = True
+
+    usage = snapshot.get("usage")
+    if isinstance(usage, dict):
+        pages = _page_count(snapshot)
+        if pages is not None and _positive_int(usage.get("total_pages")) is None:
+            usage["total_pages"] = pages
+
+    details = snapshot.get("device_info")
+    device_info: dict[str, Any] = details if isinstance(details, dict) else {}
+    mib_details = mib.get("device_info")
+    mib_info: dict[str, Any] = (
+        mib_details if isinstance(mib_details, dict) else {}
+    )
+    for key in ("serial_number", "mac_address"):
+        if not _blank(device_info.get(key)):
+            continue
+        incoming = str(mib_info.get(key) or "").strip()
+        if incoming:
+            device_info[key] = incoming
+            filled = True
+    if device_info and not isinstance(details, dict):
+        snapshot["device_info"] = device_info
+
+    toner = snapshot.get("toner")
+    toner_values: dict[str, Any] = toner if isinstance(toner, dict) else {}
+    mib_toner = mib.get("toner")
+    if isinstance(mib_toner, dict):
+        for key, info in mib_toner.items():
+            if key in toner_values:
+                continue
+            toner_values[key] = info
+            filled = True
+    if toner_values:
+        snapshot["toner"] = toner_values
+
+    if filled:
+        snapshot.setdefault("source", SNMP_SOURCE)
+
+    if _missing_telemetry(snapshot):
+        # SNMP ответил, но модели и пробега так и не дал (например, отдал
+        # только таблицу расходников): статус должен объяснять причину, а
+        # не оставлять «неизвестный хост» без телеметрии.
+        snapshot["status"] = _no_data_status(snapshot)
+    return snapshot
+
+
+async def _apply_snmp_fallbacks(
+    results: list[PrinterScanResult],
+) -> list[PrinterScanResult]:
+    """Применить SNMP-фоллбэк к ONLINE-снимкам офиса.
+
+    Запросы выполняются параллельно и только для целей со снимком: полные
+    ответы HP EWS не получают лишних UDP-пакетов, потому что
+    `apply_snmp_fallback` выходит сразу после проверки признаков
+    (`ews_blocked` либо отсутствие модели/пробега).
+    """
+    targets = [
+        result
+        for result in results
+        if result.status == "ONLINE" and isinstance(result.data, dict)
+    ]
+    if not targets:
+        return results
+    await asyncio.gather(
+        *(
+            apply_snmp_fallback(result.data, result.target.ip)
+            for result in targets
+            if isinstance(result.data, dict)
+        )
+    )
+    return results
 
 
 def _last_errors(result: PrinterScanResult) -> str:
@@ -325,6 +531,12 @@ async def collect_fleet_gently(
     случайная пауза `delay_range` секунд — при 75 офисах сбор занимает
     примерно 3–5 минут и не создаёт лавины запросов.
 
+    Снимки офиса перед сохранением проходят SNMP-фоллбэк
+    (`_apply_snmp_fallbacks` → `apply_snmp_fallback`): аппараты с закрытым
+    паролем EWS (`ews_blocked`, `401`/`403`) и частичным снимком получают
+    модель, серийный номер и пробег по Printer-MIB (RFC 3805), а при
+    молчащем SNMP — явный статус «EWS защищён паролем, SNMP недоступен».
+
     Если `delay_range` не задан, диапазон паузы берётся из настроек
     (`gentle_delay_min`, `gentle_delay_max`); путь к базе — из аргумента
     `db_path` либо из настроек. `progress_callback` вызывается после
@@ -376,6 +588,12 @@ async def collect_fleet_gently(
                 include_events=True,
                 check_db_delta=False,
             )
+            # SNMP-фоллбэк: закрытый паролем EWS (`401`/`403`) и partial
+            # snapshot (нет модели или пробега — например, HTML-заглушка
+            # вместо LEDM XML) дополняются моделью, серийным номером и
+            # пробегом по RFC 3805, поэтому в сводке больше нет
+            # «неизвестных хостов» без причины.
+            office_results = await _apply_snmp_fallbacks(office_results)
             # Результаты офиса попадают в возвращаемый список сразу после
             # опроса, до сохранения в SQLite: сбой файла базы (например,
             # временная блокировка на SMB-ресурсе) не должен отнимать уже

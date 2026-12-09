@@ -57,7 +57,7 @@
   "HP LaserJet Pro MFP M521dn": {
     "tier": "enterprise",
     "rec_monthly_pages": 12000,
-    "fuser_limit": 225000
+    "fuser_limit": 150000
   },
   "HP LaserJet Pro M501dn": {
     "tier": "enterprise",
@@ -83,6 +83,11 @@
     "tier": "enterprise",
     "rec_monthly_pages": 12000,
     "fuser_limit": 225000
+  },
+  "HP LaserJet MFP M528": {
+    "tier": "enterprise",
+    "rec_monthly_pages": 12000,
+    "fuser_limit": 150000
   },
   "HP LaserJet Enterprise M607dn": {
     "tier": "enterprise",

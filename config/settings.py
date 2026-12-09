@@ -163,7 +163,7 @@ WORK_DIR, IS_FALLBACK_WORK_DIR = _resolve_work_dir(APP_DIR)
 # подписях диалогов и футере страницы «Настройки», чтобы брендинг правился
 # в одном месте.
 APP_NAME: str = "PrintDoctor"
-APP_VERSION: str = "1.2.4"
+APP_VERSION: str = "1.2.5"
 
 # Таймаут HTTP-запросов к встроенному веб-серверу (EWS) принтера, секунды
 EWS_TIMEOUT: int = 10

@@ -731,7 +731,7 @@ class ScannerView(ctk.CTkFrame):
             collected.extend(results)
             self.after(
                 0,
-                lambda items=results, done=len(collected): self._apply_results(
+                lambda items=results, done=len(collected): self._apply_results(  # noqa: B008
                     items, done, total
                 ),
             )

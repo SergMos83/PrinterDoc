@@ -20,6 +20,14 @@ Pantum, Xerox и Ricoh получают уровень тонера, MAC, Drum �
 коды ошибок без вендор-специфичных API, а вместо «Неизвестная модель»
 сохраняется реальное название аппарата.
 
+Причина недоступности EWS сохраняется в снимке: `ews_status` — HTTP-статус
+первого неуспешного запроса (`401`/`403` — интерфейс закрыт паролем, `200` —
+ответ пришёл, но вместо LEDM XML оказалась HTML-заглушка), `ews_blocked` —
+признак закрытого паролем интерфейса. Тело ответа и заголовки в снимок не
+попадают (в HTML-заглушке EWS бывает чувствительная информация), поэтому по
+этим признакам `connectors.collector` повторно опрашивает аппарат по SNMP и
+пишет понятный статус вместо «неизвестного хоста».
+
 Функция `collect_raw_fingerprint` собирает «сырой отпечаток» незнакомого
 устройства (статусы и заголовки HTTP/HTTPS, фрагменты HTML/JSON-ответов,
 состояние портов и значения SNMP OID) в диагностический текст, который
@@ -85,6 +93,10 @@ _JETDIRECT_TIMEOUT: float = 1.5
 # Статусы аппарата, который отвечает в сети, но не отдаёт телеметрию.
 DEEP_SLEEP_STATUS: str = "Deep Sleep (TCP 9100)"
 EWS_LOCKED_STATUS: str = "EWS Locked (401/403)"
+
+# HTTP-статусы, которыми EWS сообщает о закрытом паролем интерфейсе: такой
+# ответ означает «аппарат живой, но телеметрия по HTTP недоступна».
+EWS_BLOCKED_STATUSES: frozenset[int] = frozenset({401, 403})
 
 # Заголовки ответа, по которым определяется принадлежность EWS принтеру
 # при закрытом паролем доступе (401/403): имя сервера и realm авторизации.
@@ -286,8 +298,54 @@ def _hostname_from_domain(raw_domain: str | None) -> str | None:
     return value or None
 
 
+def _record_ews_status(
+    ews_state: dict[str, Any] | None, status: int
+) -> None:
+    """Запомнить HTTP-статус первого неуспешного EWS-запроса.
+
+    Состояние `ews_state` создаётся вызывающим кодом (`get_hp_snapshot`) и
+    затем превращается в поля снимка `ews_status` и `ews_blocked`. Тело
+    ответа и заголовки в состояние не попадают: для SNMP-фоллбэка в
+    `connectors.collector` достаточно самого статуса, а в HTML-заглушке
+    EWS может быть чувствительная информация (имя устройства, серийный
+    номер, имя пользователя).
+    """
+    if ews_state is None:
+        return
+    if ews_state.get("ews_status") is None:
+        ews_state["ews_status"] = int(status)
+
+
+def _ews_status_is_blocked(status: Any) -> bool:
+    """Проверить, что HTTP-статус означает закрытый паролем EWS (401/403)."""
+    return (
+        isinstance(status, int)
+        and not isinstance(status, bool)
+        and status in EWS_BLOCKED_STATUSES
+    )
+
+
+def _stamp_ews_state(
+    snapshot: dict[str, Any], ews_state: dict[str, Any]
+) -> dict[str, Any]:
+    """Добавить в снимок признаки состояния EWS: `ews_status` и `ews_blocked`.
+
+    `ews_status` — HTTP-статус первого неуспешного EWS-запроса (`None`,
+    если все запросы ответили `200` и отдали разбираемый XML), `ews_blocked`
+    — `True` при `401`/`403`. Существующие ключи не перезаписываются:
+    минимальный снимок закрытого паролем EWS уже несёт `401`/`403` и
+    `ews_blocked=True` из `_locked_ews_snapshot`.
+    """
+    status = ews_state.get("ews_status")
+    snapshot.setdefault("ews_status", status)
+    snapshot.setdefault("ews_blocked", _ews_status_is_blocked(status))
+    return snapshot
+
+
 async def _fetch_xml(
-    session: aiohttp.ClientSession, url: str
+    session: aiohttp.ClientSession,
+    url: str,
+    ews_state: dict[str, Any] | None = None,
 ) -> ET.Element | None:
     """
     Загрузить и разобрать XML-документ EWS.
@@ -295,6 +353,12 @@ async def _fetch_xml(
     Возвращает корневой элемент либо `None`, если эндпоинт ответил
     не-200 статусом, недоступен по сети или вернул некорректный XML.
     Ошибка дополнительного запроса не должна ломать основной снимок.
+
+    Если передан `ews_state`, в нём фиксируется HTTP-статус первого
+    неуспешного запроса: `401`/`403` — интерфейс закрыт паролем (`200` не
+    пришёл), `200` — ответ получен, но тело не разобрано как XML
+    (HTML-заглушка вместо LEDM-документа). Эти признаки нужны
+    `connectors.collector`, чтобы включить SNMP-фоллбэк.
 
     Разбор выполняется `defusedxml.ElementTree` (защита от XML-бомб и
     внешних сущностей, Bandit B314/B405). Кроме `ET.ParseError`
@@ -305,6 +369,7 @@ async def _fetch_xml(
     try:
         async with session.get(url, ssl=False) as response:
             if response.status != 200:
+                _record_ews_status(ews_state, response.status)
                 return None
             xml_bytes = await response.read()
     except (TimeoutError, aiohttp.ClientError):
@@ -313,11 +378,16 @@ async def _fetch_xml(
     try:
         return ET.fromstring(xml_bytes)
     except (ET.ParseError, ValueError, KeyError, AttributeError):
+        # Ответ 200 без XML: HTML-заглушка вместо LEDM-документа.
+        _record_ews_status(ews_state, 200)
         return None
 
 
 async def _fetch_xml_endpoint(
-    session: aiohttp.ClientSession, ip: str, path: str
+    session: aiohttp.ClientSession,
+    ip: str,
+    path: str,
+    ews_state: dict[str, Any] | None = None,
 ) -> ET.Element | None:
     """Загрузить LEDM-эндпоинт EWS по HTTP, при неудаче — по HTTPS (443).
 
@@ -325,9 +395,15 @@ async def _fetch_xml_endpoint(
     отключают HTTP или отвечают на порту 80 пустой страницей. Повтор
     выполняется после сетевой ошибки, редиректа на HTTPS или не-200
     статуса, поэтому снимок не теряет данные на таких аппаратах.
+
+    `ews_state` передаётся в `_fetch_xml`: в нём фиксируется статус
+    первого неуспешного запроса (`401`/`403` для закрытого паролем EWS,
+    `200` — для HTML-заглушки вместо XML).
     """
     for scheme in _SCHEMES:
-        root = await _fetch_xml(session, f"{scheme}://{ip}{path}")
+        root = await _fetch_xml(
+            session, f"{scheme}://{ip}{path}", ews_state
+        )
         if root is not None:
             return root
     return None
@@ -617,6 +693,7 @@ async def _locked_ews_snapshot(
     paths = (_CONFIG_PATH, _USAGE_PATH)
     for scheme in _SCHEMES:
         locked = 0
+        locked_status: int | None = None
         evidence: list[str] = []
         for path in paths:
             status, text = await _read_http_status(
@@ -624,13 +701,22 @@ async def _locked_ews_snapshot(
             )
             if status == 200:
                 return None
-            if status in (401, 403):
+            if status in EWS_BLOCKED_STATUSES:
                 locked += 1
+                if locked_status is None:
+                    locked_status = status
                 evidence.append(text)
         if locked == len(paths) and _looks_like_printer(" ".join(evidence)):
-            return minimal_online_snapshot(
+            snapshot = minimal_online_snapshot(
                 EWS_LOCKED_STATUS, is_supported=False
             )
+            # Признаки закрытого паролем EWS для SNMP-фоллбэка
+            # (`connectors.collector`): статус 401/403 и флаг блокировки.
+            # Флаг остаётся в снимке даже после успешного опроса SNMP — это
+            # факт, что телеметрия EWS была недоступна.
+            snapshot["ews_status"] = locked_status
+            snapshot["ews_blocked"] = True
+            return snapshot
     return None
 
 
@@ -724,6 +810,12 @@ async def get_hp_snapshot(
         scan_total, scan_flatbed, scan_adf)
       - capabilities: dict[str, bool] (is_mfp, has_adf)
       - jams: dict[str, int] (total и разбивка по зонам)
+      - ews_status: int | None (HTTP-статус первого неуспешного EWS-запроса:
+        `200` — ответ пришёл, но вместо LEDM XML оказалась HTML-заглушка;
+        `401`/`403` — интерфейс закрыт паролем; `None` — все запросы
+        ответили `200` разбираемым XML)
+      - ews_blocked: bool (`True` при `401`/`403`; ключ остаётся в снимке
+        даже после успешного опроса SNMP — это факт, что EWS был закрыт)
 
     Если критичные данные отсутствуют (нет модели либо одновременно нет
     счётчика страниц, тонера и серийного номера), выполняется разбор HTML-
@@ -789,6 +881,13 @@ async def get_hp_snapshot(
     # повторные запросы по HTTPS (443) завершались бы ошибкой TLS.
     timeout = aiohttp.ClientTimeout(total=EWS_TIMEOUT)
 
+    # Признаки неуспеха EWS: HTTP-статус первого неудачного запроса.
+    # `401`/`403` означают закрытый паролем интерфейс (`ews_blocked`),
+    # `200` — ответ пришёл, но вместо LEDM XML пришла HTML-заглушка
+    # (модель и счётчик страниц при этом остаются `None`). По этим
+    # признакам `connectors.collector` включает SNMP-фоллбэк.
+    ews_state: dict[str, Any] = {"ews_status": None}
+
     async with aiohttp.ClientSession(
         timeout=timeout, connector=aiohttp.TCPConnector(ssl=False)
     ) as session:
@@ -804,8 +903,11 @@ async def get_hp_snapshot(
             # минимальный снимок сразу дополняется моделью, пробегом,
             # тонером и активными ошибками консоли.
             if await is_jetdirect_open(ip):
-                return await fill_snapshot_from_snmp(
-                    minimal_online_snapshot(DEEP_SLEEP_STATUS), ip
+                return _stamp_ews_state(
+                    await fill_snapshot_from_snmp(
+                        minimal_online_snapshot(DEEP_SLEEP_STATUS), ip
+                    ),
+                    ews_state,
                 )
             # Сетевой сбой: пакетному опросу нужно исходное исключение,
             # чтобы отличить отсутствие маршрута (NO_ROUTE) от OFFLINE.
@@ -827,11 +929,14 @@ async def get_hp_snapshot(
             # полей) не должен прерывать пакетный скан парка.
             sws_snapshot = await get_sws_snapshot(session, ip)
             if sws_snapshot is not None:
-                return sws_snapshot
+                return _stamp_ews_state(sws_snapshot, ews_state)
             locked_snapshot = await _locked_ews_snapshot(session, ip)
             if locked_snapshot is not None:
                 # EWS закрыт паролем: модель, пробег и S/N добываются по SNMP.
-                return await fill_snapshot_from_snmp(locked_snapshot, ip)
+                return _stamp_ews_state(
+                    await fill_snapshot_from_snmp(locked_snapshot, ip),
+                    ews_state,
+                )
             return {"error": "offline"}
 
         # Если библиотека сообщает, что принтер не в сети — пробуем SWS
@@ -842,15 +947,21 @@ async def get_hp_snapshot(
         if not data.online:
             sws_snapshot = await get_sws_snapshot(session, ip)
             if sws_snapshot is not None:
-                return sws_snapshot
+                return _stamp_ews_state(sws_snapshot, ews_state)
             locked_snapshot = await _locked_ews_snapshot(session, ip)
             if locked_snapshot is not None:
                 # EWS закрыт паролем: телеметрия добывается по Printer-MIB.
-                return await fill_snapshot_from_snmp(locked_snapshot, ip)
+                return _stamp_ews_state(
+                    await fill_snapshot_from_snmp(locked_snapshot, ip),
+                    ews_state,
+                )
             if await is_jetdirect_open(ip):
                 # JetDirect 9100 без EWS: снимок дополняется по RFC 3805.
-                return await fill_snapshot_from_snmp(
-                    minimal_online_snapshot(DEEP_SLEEP_STATUS), ip
+                return _stamp_ews_state(
+                    await fill_snapshot_from_snmp(
+                        minimal_online_snapshot(DEEP_SLEEP_STATUS), ip
+                    ),
+                    ews_state,
                 )
             if raise_network_errors:
                 try:
@@ -864,10 +975,13 @@ async def get_hp_snapshot(
         # --- Дополнительные XML-эндпоинты EWS (параллельно) ---
         # Каждый запрос выполняется по HTTP с повтором по HTTPS (443).
         config_root, usage_root, network_root = await asyncio.gather(
-            _fetch_xml_endpoint(session, ip, _CONFIG_PATH),
-            _fetch_xml_endpoint(session, ip, _USAGE_PATH),
+            _fetch_xml_endpoint(session, ip, _CONFIG_PATH, ews_state),
+            _fetch_xml_endpoint(session, ip, _USAGE_PATH, ews_state),
             _fetch_xml_endpoint(
-                session, ip, "/IoMgmt/Adapters/Wired1/Profiles/Active"
+                session,
+                ip,
+                "/IoMgmt/Adapters/Wired1/Profiles/Active",
+                ews_state,
             ),
         )
 
@@ -875,7 +989,7 @@ async def get_hp_snapshot(
         # тогда сетевые параметры берём из NetAppsDyn.xml.
         if network_root is None:
             network_root = await _fetch_xml_endpoint(
-                session, ip, "/DevMgmt/NetAppsDyn.xml"
+                session, ip, "/DevMgmt/NetAppsDyn.xml", ews_state
             )
 
         config_index = _index_texts(config_root)
@@ -1233,6 +1347,13 @@ async def get_hp_snapshot(
             },
             "capabilities": {"is_mfp": is_mfp, "has_adf": has_adf},
             "jams": jams,
+            # Признаки состояния EWS: HTTP-статус первого неуспешного
+            # запроса (`401`/`403` — закрытый паролем интерфейс, `200` —
+            # HTML-заглушка вместо LEDM XML) и флаг блокировки. По ним
+            # `connectors.collector` включает SNMP-фоллбэк, а отчёт
+            # показывает причину отсутствия телеметрии.
+            "ews_status": ews_state.get("ews_status"),
+            "ews_blocked": _ews_status_is_blocked(ews_state.get("ews_status")),
         }
 
         # --- SNMP-фоллбэк RFC 3805 (LEDM, Marvell и SWS данных не дали) ---

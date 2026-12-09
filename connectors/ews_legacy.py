@@ -263,7 +263,7 @@ def _text_lines(page: str) -> list[str]:
 
 def _clean_value(value: str) -> str:
     """Убрать ведущие разделители (двоеточие, тире) и лишние пробелы."""
-    return value.strip().lstrip(":—-–—").strip()
+    return value.strip().lstrip(":—-–").strip()
 
 
 def _longest_label(line: str, labels: Sequence[str]) -> str | None:

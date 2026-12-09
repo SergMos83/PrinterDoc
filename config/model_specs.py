@@ -9,6 +9,12 @@
 в реестр, поэтому новые аппараты парка сразу получают нормативы `tier`,
 `rec_monthly_pages` и `fuser_limit`.
 
+Нормативы seed-файла имеют приоритет над локальным реестром
+(`_merge_seed_specs`): файл обновляется вместе с программой, поэтому
+исправленный ресурс печки (например, `M521dn` и `M528` — 150 000 страниц)
+доходит до уже существующих установок, а модели, зарегистрированные
+автоматически, сохраняются без изменений.
+
 Поиск нормативов выполняется в два шага: точное совпадение названия без
 учёта регистра, затем совпадение по токену серии (`521`, `137`, `1536`,
 `135`, `107`, `404`, `428`, `4003`) — берётся самый длинный совпавший
@@ -183,20 +189,41 @@ def _ensure_registry_file() -> None:
     _write_json(MODEL_SPECS_PATH, _read_json(DEFAULT_MODEL_SPECS_PATH))
 
 
+def _merge_seed_specs(
+    local_specs: dict[str, dict[str, Any]],
+    seed_specs: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Слить локальный реестр нормативов с seed-справочником.
+
+    Записи seed-файла (`config/default_model_specs.json`) важнее локальных:
+    справочник обновляется вместе с программой, поэтому исправленный
+    ресурс печки (`HP LaserJet Pro MFP M521dn`, `HP LaserJet MFP M528` —
+    150 000 страниц) и новые модели доходят до уже существующих установок,
+    где `data/model_specs.json` был создан из прежней версии seed-файла.
+    Модели, зарегистрированные автоматически (`_classify_model`), в
+    seed-файле отсутствуют и сохраняются как есть.
+    """
+    merged = dict(local_specs)
+    merged.update(seed_specs)
+    return merged
+
+
 def load_model_specs() -> dict[str, dict[str, Any]]:
-    """Прочитать реестр нормативов моделей (при необходимости из seed-файла).
+    """Прочитать реестр нормативов моделей с приоритетом seed-справочника.
 
     Если локальный реестр отсутствует, он создаётся копией
     `config/default_model_specs.json`. Пустой или повреждённый JSON
     заменяется содержимым seed-файла, поэтому аналитика всегда получает
-    нормативы распространённых моделей HP.
+    нормативы распространённых моделей HP. Нормативы seed-файла
+    перекрывают одноимённые записи локального реестра (`_merge_seed_specs`):
+    автоматически зарегистрированные модели остаются, а исправленные
+    значения ресурса печки применяются без ручного удаления
+    `data/model_specs.json`.
     """
     with _LOCK:
         _ensure_registry_file()
-        specs = _read_json(MODEL_SPECS_PATH)
-        if specs:
-            return specs
-        return _read_json(DEFAULT_MODEL_SPECS_PATH)
+        seed_specs = _read_json(DEFAULT_MODEL_SPECS_PATH)
+        return _merge_seed_specs(_read_json(MODEL_SPECS_PATH), seed_specs)
 
 
 def _match_model(

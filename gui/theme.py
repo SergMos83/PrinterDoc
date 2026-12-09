@@ -240,6 +240,4 @@ def is_warning_state(
         return True
     if has_jam:
         return True
-    if toner_black is not None and toner_black < LOW_TONER_THRESHOLD:
-        return True
-    return False
+    return bool(toner_black is not None and toner_black < LOW_TONER_THRESHOLD)

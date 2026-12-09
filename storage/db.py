@@ -267,11 +267,11 @@ _SCHEMA_SQL: tuple[str, ...] = (
         UNIQUE(device_key, event_code, event_page_count)
     )
     """,
-    "CREATE INDEX IF NOT EXISTS idx_snapshots_device "
-    "ON snapshots(device_key, scanned_at)",
+    ("CREATE INDEX IF NOT EXISTS idx_snapshots_device "
+    "ON snapshots(device_key, scanned_at)"),
     "CREATE INDEX IF NOT EXISTS idx_devices_ip ON devices(last_ip)",
-    "CREATE INDEX IF NOT EXISTS idx_events_device "
-    "ON device_events(device_key)",
+    ("CREATE INDEX IF NOT EXISTS idx_events_device "
+    "ON device_events(device_key)"),
 )
 
 # Обновление строки устройства при ONLINE-опросе. Счётчик страниц
@@ -1090,9 +1090,7 @@ def evaluate_model_support(
 
     if not page_count and serial is None and not has_toner:
         return False
-    if _model_is_partial(text) and not page_count:
-        return False
-    return True
+    return not (_model_is_partial(text) and not page_count)
 
 
 def _migrate_device_key(
@@ -1632,7 +1630,6 @@ def _resolve_period_bounds(
     """
     lower: str | None = None
     upper: str | None = None
-    previous_only: bool = False
 
     if date_from is not None or date_to is not None:
         if date_from is not None:
@@ -1652,7 +1649,7 @@ def _resolve_period_bounds(
     if days is None:
         return None, None, False
     if isinstance(days, bool) or not isinstance(days, int):
-        raise ValueError("Количество дней периода должно быть целым числом")
+        raise ValueError("Количество дней периода должно быть целым числом")  # noqa: TRY004
     if days == 0:
         return None, None, True
     if days < 0:

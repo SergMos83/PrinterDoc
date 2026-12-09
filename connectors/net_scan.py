@@ -691,7 +691,7 @@ async def scan_subnet(
     """
     network = ipaddress.ip_network(cidr, strict=False)
     if not isinstance(network, ipaddress.IPv4Network):
-        raise ValueError(f"Поддерживаются только IPv4-сети: {cidr}")
+        raise ValueError(f"Поддерживаются только IPv4-сети: {cidr}")  # noqa: TRY004
 
     if mode not in ("active", "passive"):
         raise ValueError(f"Неизвестный режим сканирования: {mode!r}")
